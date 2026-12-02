@@ -18,9 +18,10 @@ Move counters are not part of position identity. The six-field FEN
 position identity, not necessarily a full FEN. A difference in castling
 rights or a genuinely legal en-passant capture means the positions differ.
 
-The deepest matching position within the effective opening horizon is
-preferred. This supports transpositions: two different legal move orders can
-reach the same position.
+Among eligible matches, the greatest effective game depth is preferred. This
+is not necessarily the match with the greatest reference depth. The rule
+supports transpositions: two different legal move orders can reach the same
+position.
 
 ## Comparing histories at a shared position
 
@@ -57,9 +58,11 @@ same board state and legal rights while reaching it through different moves.
 
 ### How pgn-eco ranks matching histories
 
-The classifier first prefers the deepest legal reference position within the
-effective opening horizon. If different ECO codes reach that position, it
-compares the played history with each reference history:
+The classifier first selects the eligible candidate at the greatest effective
+game depth. Reference depth determines eligibility, but the greatest
+reference depth is not necessarily selected. If different ECO codes reach
+equally ranked candidates, the classifier compares the played history with
+each reference history:
 
 1. A unique exact ordered move history is the strongest evidence.
 2. Before comparing distances, it may remove a complete reversible cycle
@@ -166,13 +169,15 @@ new measurements.
 ## Three- and four-character results
 
 The default mode uses three-character codes. Mode 4 considers both
-three-character and four-character matches. It prefers the deeper match,
-even when that result is a three-character fallback. At equal depth, exact
-history and the history comparison above are used. A unique four-character
-code can refine a three-character result only when the candidates have the
-same three-character prefix. An unresolved tie between different prefixes
-remains ambiguous. The program never creates a suffix that is not in the
-book and never shortens a five-character code.
+three-character and four-character matches. It prefers the match with the
+greatest effective game depth, even when that result is a three-character
+fallback. At equal effective depth, a candidate outside the strict interior
+of an accepted completed neutral cycle is preferred. Exact move-history
+evidence and the history comparison above then rank remaining candidates. A
+unique four-character code can refine a three-character result only when the
+candidates have the same three-character prefix. An unresolved tie between
+different prefixes remains ambiguous. The program never creates a suffix that
+is not in the book and never shortens a five-character code.
 
 An explicit `--eco-book FILE` is exclusive in both modes: only references
 from that file are loaded. This also applies in mode 4. A three-character
@@ -180,6 +185,54 @@ fallback can come from a three-character reference in that same selected book;
 no separate default book is added. Without `--eco-book`, a non-empty
 `PGN_ECO_BOOK` selects the default. If it is unset or empty, the program
 searches the configured per-user location and then installed locations.
+
+Both modes use the depth of each candidate's own reference line. If the game
+reaches that position at actual ply `G`, and the reference reaches it at ply
+`R`, define effective game depth `E(G)` as:
+
+```text
+E(G) = G - 4*C(G)
+```
+
+The candidate is eligible only when `R <= E(G) <= R + 6`. `C(G)` counts
+completed, non-overlapping four-ply cycles accepted by the deterministic
+left-to-right cycle tracker no later than the candidate's actual game ply. A
+cycle counts only when four consecutive legal halfmoves return to the same
+strict opening key. The key includes pieces, the player to move, castling
+rights and legally usable en-passant rights; move counters are excluded.
+Overlapping windows are not counted twice, while cycles that meet at an
+endpoint can be counted consecutively. Other reversible manoeuvres receive no
+compensation. A shorter played route does not automatically receive a longer
+reference's ECO label, and later return to a shallower position does not erase
+a greater effective depth already reached.
+
+The six-ply allowance and selection rules are a classification policy, not a
+claim that every reference book has an objectively correct ECO taxonomy.
+Among eligible candidates, the greatest effective game depth wins. At the same
+maximum effective depth, candidates strictly inside an accepted completed
+cycle lose priority when an outside candidate exists. A candidate at a cycle
+start or endpoint is outside its interior. If every maximal candidate is
+inside a cycle, they remain eligible. A candidate reached inside a cycle is
+scored using only cycles completed by its own ply; completion later does not
+retroactively reduce its effective depth. After these depth and cycle rules,
+exact history and history-aware transposition ranking are applied. A remaining
+genuine tie remains ambiguous; actual game ply, book order and lexical ECO
+order do not break it.
+
+The parser stops analyzing main-line SAN only when no remaining reference can
+be eligible and no pending cycle can change the equal-depth interior
+preference. Let `D` be the deepest indexed reference ply and `C` the number of
+accepted cycles so far. The safe upper bound is `D + 6`. Search may stop only
+when both the current effective ply and the effective ply at the earliest
+still-possible start of another cycle exceed that bound. A later possible
+cycle starts at a greater effective ply; at its endpoint the four added
+half-moves are exactly canceled by the added cycle. Any already eligible
+candidate that a pending cycle could mark as interior lies at or after that
+pending start, so the same check prevents stopping before the interior
+tie-break is knowable. The parser also stops when the number of pieces falls
+below the minimum present in any indexed reference position, since captures
+cannot increase that count. These book-derived bounds avoid a fixed absolute
+ply limit without missing an eligible match or changing final selection.
 
 ## Input and analysis limits
 
@@ -189,12 +242,48 @@ legally parses relevant main-line moves from the start of the game. It skips
 move-legality checks inside parenthesized variations and stops checking later
 main-line move text when those moves cannot affect the opening result.
 
-The normal maximum is 40 half-moves. Analysis can stop earlier at the
-deepest useful position in the loaded book or when fewer than 20 pieces
-remain. A single PGN record is limited to 64 MiB. An illegal main-line move
-inside the analyzed opening prevents that opening line from being used.
-Later illegal moves and illegal moves inside variations do not invalidate an
-otherwise valid opening classification.
+Both modes use the same reference-relative eligibility and book-derived safe
+search bounds, and may analyze beyond 40 half-moves when a later match remains
+possible. Search ends at the safe reference-depth/cycle bound, the selected
+book's minimum indexed material bound, the end of the game, or the first
+invalid main-line move actually reached during opening analysis. A single PGN
+record is limited to 64 MiB. Moves inside parenthesized variations are not
+checked for chess legality. PGN structure needed for safe processing is still
+checked.
+
+Both modes separate a legal-prefix classification from main-line chess-move
+parsing. If an illegal or ambiguous SAN move, or an analytical null move, is
+reached while opening analysis is active, position reconstruction stops before
+that token. A unique match at a meaningful non-root position in the legal
+prefix remains a classification result and may be written by output modes. A
+root-only match is not enough to assign a code. The token and its ply are
+reported; original movetext is not repaired. A null move is not applied. The
+SAN reader also accepts some noncanonical spellings when they identify
+exactly one legal move. For example, a pawn capture written as `xc6` is
+accepted only if exactly one legal pawn capture reaches c6. Other piece types
+do not count toward this ambiguity check. Pinned or otherwise illegal pawn
+captures are excluded, and a required promotion must still be specified. The
+same move spelling has the same meaning in both classification modes.
+
+In `--check`, the code comparison is reported separately from the parser
+finding. The per-game and debug reports include `parser=invalid-SAN` and the
+parse detail. The check exit status is 1 even when the valid-prefix code is an
+exact match, because an invalid move was encountered. Output modes also emit
+the diagnostic, preserve the move bytes, and may write a unique prefix code;
+they return 0 when file processing and publication succeed, or 2 on a
+processing or I/O failure. Ambiguous or unclassifiable valid prefixes remain
+ambiguous or unclassifiable and do not produce a code. The check exit status
+remains 1 for a parser finding, even if a valid-prefix code is exact; successful
+output processing can return 0 while retaining the diagnostic on stderr.
+Structural PGN errors, unsupported variants and file-processing failures
+remain distinct. Moves after the proven search boundary remain outside opening
+analysis; this is why pgn-eco is not a full-game PGN validator.
+
+For both modes, the parser records the exact strict position key and piece
+count it already needs for cycle detection. The classifier reuses these
+immutable per-game values for book lookup and the material stopping check.
+This avoids rebuilding the same keys and recounting the same pieces; the cycle
+definition and the classifier's position identity are unchanged.
 
 With --fill-missing, a syntactically supported ECO3 or ECO4 tag is copied byte
 for byte and receives no chess classification. A game with multiple ECO tags
@@ -249,6 +338,15 @@ both defaults. Each book is staged, verified and parsed before its own atomic
 activation. If the second activation fails after the first succeeds, the
 diagnostic reports partial completion; the first book remains updated and the
 second keeps its previous file.
+
+In `--debug` output, `game_ply` is the actual game ply `G`, `reference_ply` is
+the selected reference's ply `R`, and `effective_ply` is `E(G)` after accepted
+cycle compensation. When a unique code comes from one unambiguous position
+without history ranking, `reference_ply_basis` identifies an eligible
+supporting reference rather than implying that one specific line won a
+historical comparison. The JSON audit timeline lists eligible and ineligible
+references separately from its explicitly labeled legacy pgn-extract
+comparison fields.
 
 ## Output safety
 

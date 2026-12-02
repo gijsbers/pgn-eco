@@ -51,27 +51,35 @@ int fen_piece(char letter)
     return type == NO_PIECE ? EMPTY : (color == WHITE ? type : -type);
 }
 
-bool san_origin_matches(const std::string& supplied,
-                        const std::string& canonical, const Move& move)
+// LAN only adds an explicit source square to an already legal move candidate.
+// Keep capture and promotion spelling strict; the optional piece must match.
+bool lan_matches(const std::string& text, const Move& move, PieceType piece)
+{
+    const char letter = piece == PAWN ? 'P' : piece_letter(piece);
+    const std::size_t prefix = !text.empty() && text[0] == letter ? 1 : 0;
+    if (text.size() < prefix + 4 ||
+        text[prefix] != 'a' + move.from % 8 ||
+        text[prefix + 1] != '1' + move.from / 8) return false;
+    std::string body;
+    if (move.flags & MOVE_CAPTURE) body += 'x';
+    else if (text[prefix + 2] == '-') body += '-';
+    body += Position::square_to_string(move.to);
+    if (move.flags & MOVE_PROMOTION) {
+        body += '=';
+        body += piece_letter(move.promotion);
+    }
+    return text.compare(prefix + 2, std::string::npos, body) == 0;
+}
+
+bool san_origin_matches(const std::string& supplied_core,
+                        const std::string& canonical_core, const Move& move)
 {
     if (move.from < 0 || move.from >= 64 ||
         (move.flags & (MOVE_CASTLE_KINGSIDE | MOVE_CASTLE_QUEENSIDE)))
         return false;
-    if (supplied.empty() || canonical.empty() || supplied[0] != canonical[0] ||
-        std::string("KQRBN").find(supplied[0]) == std::string::npos)
+    if (supplied_core.empty() || canonical_core.empty() || supplied_core[0] != canonical_core[0] ||
+        std::string("KQRBN").find(supplied_core[0]) == std::string::npos)
         return false;
-    std::size_t supplied_end = supplied.size();
-    std::size_t canonical_end = canonical.size();
-    if (supplied_end > 1 && (supplied[supplied_end - 1] == '+' ||
-                             supplied[supplied_end - 1] == '#')) --supplied_end;
-    if (canonical_end > 1 && (canonical[canonical_end - 1] == '+' ||
-                              canonical[canonical_end - 1] == '#')) --canonical_end;
-    const bool supplied_suffix = supplied_end != supplied.size();
-    const bool canonical_suffix = canonical_end != canonical.size();
-    if (supplied_suffix != canonical_suffix ||
-        (supplied_suffix && supplied[supplied_end] != canonical[canonical_end])) return false;
-    const std::string supplied_core = supplied.substr(0, supplied_end);
-    const std::string canonical_core = canonical.substr(0, canonical_end);
     if (supplied_core.size() <= 2 || canonical_core.size() <= 1) return false;
     std::size_t canonical_origin = 0;
     const std::size_t body_after_piece = 1;
@@ -116,25 +124,16 @@ bool san_origin_matches(const std::string& supplied,
     return false;
 }
 
-bool san_missing_check_suffix_matches(const std::string& supplied,
-                                      const std::string& canonical)
-{
-    return canonical.size() == supplied.size() + 1 &&
-           !supplied.empty() &&
-           canonical.compare(0, supplied.size(), supplied) == 0 &&
-           (canonical[canonical.size() - 1] == '+' ||
-            canonical[canonical.size() - 1] == '#');
-}
-
 struct SanShape {
     bool castle;
     unsigned int castle_flag;
     int destination;
     PieceType piece;
+    bool omitted_pawn_capture_file;
     bool promotion_given;
     PieceType promotion;
     SanShape() : castle(false), castle_flag(0), destination(-1), piece(NO_PIECE),
-        promotion_given(false), promotion(NO_PIECE) {}
+        omitted_pawn_capture_file(false), promotion_given(false), promotion(NO_PIECE) {}
 };
 
 bool san_square(const std::string& text, int at, int& square)
@@ -187,12 +186,18 @@ bool parse_san_shape(const std::string& supplied, SanShape& shape)
         prefix.erase(capture, 1);
     }
     origin = prefix;
+    if (shape.piece == PAWN && origin.empty() && capture != std::string::npos)
+        shape.omitted_pawn_capture_file = true;
     if (origin.size() > 2) return false;
     for (std::size_t i = 0; i < origin.size(); ++i) {
         const char c = origin[i];
         if (!((c >= 'a' && c <= 'h') || (c >= '1' && c <= '8'))) return false;
     }
-    if (shape.piece == PAWN) {
+    if (shape.piece == PAWN && origin.size() == 2 &&
+        origin[0] >= 'a' && origin[0] <= 'h' && origin[1] >= '1' && origin[1] <= '8') {
+        // LAN without a piece letter: the source may contain any piece.
+        shape.piece = NO_PIECE;
+    } else if (shape.piece == PAWN) {
         if (origin.size() > 1 || (!origin.empty() &&
             (origin[0] < 'a' || origin[0] > 'h'))) return false;
     } else if (origin.size() == 2 &&
@@ -580,7 +585,11 @@ std::vector<Move> Position::pseudo_legal_moves() const
                         PieceType promotions[] = { QUEEN, ROOK, BISHOP, KNIGHT };
                         int p; for (p = 0; p < 4; ++p) moves.push_back(Move(square, target, promotions[p], MOVE_CAPTURE | MOVE_PROMOTION));
                     } else moves.push_back(Move(square, target, NO_PIECE, MOVE_CAPTURE));
-                } else if (target == en_passant_square_ && board_[square_of(file + df, rank)] == make_piece(opposite(side_to_move_), PAWN)) {
+                } else if (target == en_passant_square_ &&
+                           target / 8 == (side_to_move_ == WHITE ? 5 : 2) &&
+                           board_[target] == EMPTY &&
+                           board_[square_of(file + df, rank)] ==
+                               make_piece(opposite(side_to_move_), PAWN)) {
                     moves.push_back(Move(square, target, NO_PIECE, MOVE_EN_PASSANT | MOVE_CAPTURE));
                 }
             }
@@ -698,7 +707,7 @@ void Position::apply_unchecked(const Move& move)
     if (move.flags & (MOVE_CASTLE_KINGSIDE | MOVE_CASTLE_QUEENSIDE)) captured = EMPTY;
     en_passant_square_ = -1;
     if (type_of(moving) == PAWN || captured != EMPTY || (move.flags & MOVE_EN_PASSANT)) halfmove_clock_ = 0;
-    else ++halfmove_clock_;
+    else if (halfmove_clock_ < INT_MAX) ++halfmove_clock_;
     if (move.flags & MOVE_EN_PASSANT) {
         board_[move.to + (mover == WHITE ? -8 : 8)] = EMPTY;
         captured = make_piece(opposite(mover), PAWN);
@@ -731,7 +740,7 @@ void Position::apply_unchecked(const Move& move)
         }
     }
     if (move.flags & MOVE_DOUBLE_PAWN) en_passant_square_ = move.from + (mover == WHITE ? 8 : -8);
-    if (mover == BLACK) ++fullmove_number_;
+    if (mover == BLACK && fullmove_number_ < INT_MAX) ++fullmove_number_;
     side_to_move_ = opposite(side_to_move_);
 }
 bool Position::make_move(const Move& requested, Undo& undo)
@@ -750,8 +759,8 @@ bool Position::make_null_move(Undo& undo)
     if (in_check(side_to_move_)) return false;
     save(undo);
     en_passant_square_ = -1;
-    ++halfmove_clock_;
-    if (side_to_move_ == BLACK) ++fullmove_number_;
+    if (halfmove_clock_ < INT_MAX) ++halfmove_clock_;
+    if (side_to_move_ == BLACK && fullmove_number_ < INT_MAX) ++fullmove_number_;
     side_to_move_ = opposite(side_to_move_);
     return true;
 }
@@ -824,7 +833,9 @@ bool Position::parse_san(const std::string& text, Move& move) const
                 if (!(candidate.flags & shape.castle_flag)) continue;
             } else {
                 if (candidate.to != shape.destination ||
-                    type_of(board_[candidate.from]) != shape.piece ||
+                    (shape.piece != NO_PIECE && type_of(board_[candidate.from]) != shape.piece) ||
+                    (shape.omitted_pawn_capture_file &&
+                     !(candidate.flags & MOVE_CAPTURE)) ||
                     (shape.promotion_given && candidate.promotion != shape.promotion))
                     continue;
             }
@@ -856,7 +867,9 @@ bool Position::parse_san_and_make(const std::string& text, Move& move, Undo& und
                 if (!(candidate.flags & shape.castle_flag)) continue;
             } else {
                 if (candidate.to != shape.destination ||
-                    type_of(board_[candidate.from]) != shape.piece ||
+                    (shape.piece != NO_PIECE && type_of(board_[candidate.from]) != shape.piece) ||
+                    (shape.omitted_pawn_capture_file &&
+                     !(candidate.flags & MOVE_CAPTURE)) ||
                     (shape.promotion_given && candidate.promotion != shape.promotion))
                     continue;
             }
@@ -884,20 +897,26 @@ bool Position::find_san_move(const std::string& text,
         (supplied_base[supplied_base.size() - 1] == '+' ||
          supplied_base[supplied_base.size() - 1] == '#'))
         supplied_base.erase(supplied_base.size() - 1);
+    SanShape shape;
+    const bool omitted_pawn_capture_file =
+        parse_san_shape(text, shape) && shape.omitted_pawn_capture_file;
     std::size_t i;
     bool found = false;
     Move match;
     for (i = 0; i < moves.size(); ++i) {
-        /* Check suffixes require a reply-move generation to distinguish +
-           from #. First compare the cheap SAN core so that this work is done
-           only for moves that could match the supplied notation. */
+        // Check/mate suffixes annotate a move; only its legal SAN body must match.
         const std::string base = san_from_legal_moves(moves[i], moves, false);
-        if (base != supplied_base &&
-            !san_origin_matches(supplied_base, base, moves[i])) continue;
-        const std::string canonical = san_from_legal_moves(moves[i], moves, true);
-        if (canonical != text &&
-            !san_missing_check_suffix_matches(text, canonical) &&
-            !san_origin_matches(text, canonical, moves[i])) continue;
+        if (omitted_pawn_capture_file) {
+            if (type_of(board_[moves[i].from]) != PAWN ||
+                !(moves[i].flags & MOVE_CAPTURE) || base.size() < 2 ||
+                base[0] < 'a' || base[0] > 'h' ||
+                base.substr(1) != supplied_base) continue;
+        } else {
+            if (base != supplied_base &&
+                !san_origin_matches(supplied_base, base, moves[i]) &&
+                !lan_matches(supplied_base, moves[i], type_of(board_[moves[i].from])))
+                continue;
+        }
         if (found) return false;
         match = moves[i];
         found = true;

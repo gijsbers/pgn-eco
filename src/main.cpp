@@ -1,4 +1,5 @@
 #include "pgn_eco/pgn.h"
+#include "pgn_eco/relative_depth.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -33,11 +34,13 @@ const std::size_t MAX_GAME_BYTES = 64U * 1024U * 1024U;
 const std::size_t MAX_BATCH_GAMES = 512U;
 const std::size_t MAX_BATCH_BYTES = 128U * 1024U * 1024U;
 /* Lichess' production opening lookup examines positions through ply 40. */
-const int MAX_CLASSIFY_PLIES = 40;
 const char* const LICHESS_REVISION = "c67912be581f0793dbaa776be5ccf111e01f88d9";
 const char* const SCID_REVISION = "fc26337165346192b5399780357561401930dff4";
 const char* const SCID_SHA256 = "acd73837668a0791aa4d1b174fdfe8b19efa361ac2437b45735b397b0e20c4a7";
+const char* const PGN_ECO_VERSION = "1.2.0";
+#ifndef PGN_ECO_TESTING
 const unsigned long SCID_BYTES = 1089733UL;
+#endif
 
 double monotonic_ms();
 
@@ -46,13 +49,16 @@ struct ClassificationTiming {
     double key_ms;
     double lookup_ms;
     double history_ms;
+    unsigned long book_lookups;
     ClassificationTiming() : fen_ms(0.0), key_ms(0.0), lookup_ms(0.0),
-        history_ms(0.0) {}
+        history_ms(0.0), book_lookups(0) {}
 };
 
 struct TagSpan {
     std::string name;
     std::string value;
+    std::size_t pair_begin;
+    std::size_t pair_end;
     std::size_t value_begin;
     std::size_t value_end;
     std::size_t line_begin;
@@ -85,11 +91,39 @@ struct HistoryDistance {
         white_lcs(0), black_lcs(0), white_swaps(0), black_swaps(0), common_prefix(0) {}
 };
 
+/* One code's representative witness at the winning effective-depth tier.
+   This keeps the ECO decision tied to the position and reference that
+   actually supplied that code, even when equal-ranked positions are merged. */
+struct MatchProvenance {
+    std::string code;
+    std::string reference_basis;
+    int game_ply;
+    int reference_ply;
+    int effective_ply;
+    unsigned long cycles;
+    bool inside_cycle;
+    bool exact_history;
+    bool has_history_score;
+    unsigned long equivalent_candidates;
+    HistoryDistance history_score;
+    std::string position_key;
+    std::string fen;
+    std::string audit_json;
+    MatchProvenance() : game_ply(-1), reference_ply(-1), effective_ply(-1),
+        cycles(0), inside_cycle(false), exact_history(false),
+        has_history_score(false), equivalent_candidates(1) {}
+};
+
 struct Classification {
     enum State { FOUND, NONE, AMBIGUOUS, INVALID } state;
     std::string eco;
     int ply;
+    int reference_ply;
+    std::string reference_ply_basis;
     int examined_plies;
+    unsigned long neutral_cycles;
+    int adjusted_game_ply;
+    bool inside_completed_cycle;
     bool fallback;
     std::string detail;
     std::string position_key;
@@ -99,13 +133,18 @@ struct Classification {
     std::set<std::string> exact_alternatives;
     std::set<std::string> matching_codes;
     std::map<std::string, HistoryDistance> history_scores;
+    std::map<std::string, MatchProvenance> provenance_by_code;
+    std::map<std::string, MatchProvenance> cycle_rejected_provenance;
+    std::map<std::string, MatchProvenance> mode4_lower_provenance;
     bool exact_history_match;
     bool book_conflict;
+    bool provenance_unique;
     std::string history_evidence;
     std::string mode4_priority;
     std::string audit_json;
-    Classification() : state(NONE), ply(-1), examined_plies(0), fallback(false),
-        exact_history_match(false), book_conflict(false) {}
+    Classification() : state(NONE), ply(-1), reference_ply(-1), examined_plies(0),
+        neutral_cycles(0), adjusted_game_ply(-1), inside_completed_cycle(false), fallback(false),
+        exact_history_match(false), book_conflict(false), provenance_unique(false) {}
 };
 
 struct OpeningReference {
@@ -129,15 +168,26 @@ struct BookStats {
     unsigned long corrected_missing_capture_markers;
     int max_plies;
     int max_match_plies;
+    int min_position_pieces;
     std::map<std::string, unsigned long> references;
     std::vector<std::string> rejected_details;
     std::vector<std::string> conflict_details;
     BookStats() : rows(0), positions(0), multi_reference_positions(0), conflicts(0),
         invalid_rows(0), source_records(0), ignored_scid_depth(0),
         corrected_check_suffixes(0), corrected_missing_capture_markers(0),
-        max_plies(0), max_match_plies(0) {}
+        max_plies(0), max_match_plies(0), min_position_pieces(INT_MAX) {}
     std::map<std::string, unsigned long> code_counts;
 };
+
+int piece_count_from_opening_key(const std::string& key)
+{
+    const std::size_t end = key.find(' ');
+    const std::size_t limit = end == std::string::npos ? key.size() : end;
+    int pieces = 0;
+    for (std::size_t i = 0; i < limit; ++i)
+        if (std::isalpha(static_cast<unsigned char>(key[i]))) ++pieces;
+    return pieces;
+}
 
 struct RouteDiagnostic {
     std::set<std::string> codes;
@@ -670,6 +720,8 @@ std::string audit_match_json(const std::vector<const OpeningReference*>& eligibl
                              const std::map<std::string, HistoryDistance>& scores,
                              const std::set<std::string>& matching,
                              bool exact_match,
+                             unsigned long neutral_cycles,
+                             bool inside_cycle,
                              const std::vector<std::string>& game_history,
                              const std::vector<Move>& game_moves,
                              const std::vector<std::string>& game_sans,
@@ -680,6 +732,11 @@ std::string audit_match_json(const std::vector<const OpeningReference*>& eligibl
     const ReducedHistory reduced_game = erase_state_cycles(game_history, game_moves, true);
     std::ostringstream out;
     out << "{\"match_ply\":" << game_moves.size()
+        << ",\"game_ply\":" << game_moves.size()
+        << ",\"neutral_four_ply_cycles\":" << neutral_cycles
+        << ",\"effective_game_ply\":"
+        << compensated_game_ply(static_cast<int>(game_moves.size()), neutral_cycles)
+        << ",\"cycle_interior\":" << (inside_cycle ? "true" : "false")
         << ",\"position_key_epd\":" << json_string(key)
         << ",\"match_fen\":" << json_string(fen)
         << ",\"game_fen_ep_field\":";
@@ -758,6 +815,11 @@ std::string audit_match_json(const std::vector<const OpeningReference*>& eligibl
             compare_distance(distance, code_best->second) == 0 &&
             distance.reference_plies == code_best->second.reference_plies;
         out << "{\"eco\":" << json_string(ref.eco)
+            << ",\"reference_ply\":" << ref.plies
+            << ",\"game_ply\":" << game_moves.size()
+            << ",\"effective_game_ply\":"
+            << compensated_game_ply(static_cast<int>(game_moves.size()), neutral_cycles)
+            << ",\"eligible\":true"
             << ",\"reference_plies\":" << ref.plies
             << ",\"native_pgn\":" << (ref.native_pgn ? "true" : "false")
             << ",\"exact_history\":" << (ref_exact ? "true" : "false")
@@ -802,12 +864,24 @@ std::string audit_match_json(const std::vector<const OpeningReference*>& eligibl
 }
 
 void append_audit_timeline(Classification& result, const OpeningBook& book,
+                           bool mode4,
                            const std::vector<std::string>& positions,
                            const std::vector<Move>& moves,
                            const std::vector<std::string>& sans,
                            const std::vector<std::string>& fens)
 {
     if (result.audit_json.empty()) return;
+    std::vector<unsigned long> cycle_counts(positions.size(), 0);
+    std::vector<bool> cycle_interiors(positions.size(), false);
+    if (!positions.empty()) {
+        NeutralCycleTracker tracker(positions[0]);
+        for (std::size_t ply = 1; ply < positions.size(); ++ply) {
+            if (tracker.observe(positions[ply], static_cast<int>(ply)))
+                for (std::size_t offset = 1; offset <= 3 && offset < ply; ++offset)
+                    cycle_interiors[ply - offset] = true;
+            cycle_counts[ply] = tracker.cycles();
+        }
+    }
     std::vector<std::string> castling;
     for (unsigned int mask = 0; mask < 16; ++mask) {
         std::string rights;
@@ -863,19 +937,29 @@ void append_audit_timeline(Classification& result, const OpeningBook& book,
                 }
             }
         }
+        const int effective = compensated_game_ply(static_cast<int>(ply), cycle_counts[ply]);
         std::set<std::string> strict_codes;
+        std::vector<const OpeningReference*> common_candidates;
         OpeningBook::const_iterator strict = book.find(key);
-        if (strict != book.end())
+        if (strict != book.end()) {
             for (std::vector<OpeningReference>::const_iterator ref = strict->second.begin();
-                 ref != strict->second.end(); ++ref)
-                if (ref->eco.size() == 3 && ref->native_pgn &&
-                    ply >= static_cast<std::size_t>(ref->plies) &&
-                    ply - static_cast<std::size_t>(ref->plies) <= 6)
-                    strict_codes.insert(ref->eco);
+                 ref != strict->second.end(); ++ref) {
+                if (ref->eco.size() == 3 || (mode4 && ref->eco.size() == 4)) {
+                    common_candidates.push_back(&*ref);
+                    if (relative_reference_eligible(static_cast<int>(ply), ref->plies,
+                                                    cycle_counts[ply]))
+                        strict_codes.insert(ref->eco);
+                }
+            }
+        }
         std::string game_ep;
         std::istringstream key_fields(key);
         for (int i = 0; i < 4; ++i) key_fields >> game_ep;
         out << "{\"ply\":" << ply
+            << ",\"game_ply\":" << ply
+            << ",\"effective_game_ply\":" << effective
+            << ",\"neutral_four_ply_cycles\":" << cycle_counts[ply]
+            << ",\"cycle_interior\":" << (cycle_interiors[ply] ? "true" : "false")
             << ",\"played_san\":" << json_string(ply == 0 ? "" : sans[ply - 1])
             << ",\"played_uci\":" << json_string(ply == 0 ? "" : move_token(moves[ply - 1]))
             << ",\"position_key_epd\":" << json_string(key)
@@ -883,6 +967,57 @@ void append_audit_timeline(Classification& result, const OpeningBook& book,
             << ",\"fen\":" << json_string(ply < fens.size() ? fens[ply] : std::string())
             << ",\"strict_eco_codes\":";
         json_string_array(out, std::vector<std::string>(strict_codes.begin(), strict_codes.end()));
+        out << ",\"reference_candidates\":[";
+        for (std::size_t c = 0; c < common_candidates.size(); ++c) {
+            if (c) out << ',';
+            const OpeningReference& ref = *common_candidates[c];
+            const bool eligible = relative_reference_eligible(static_cast<int>(ply),
+                ref.plies, cycle_counts[ply]);
+            const bool exact_history = ref.positions.size() == ply + 1 &&
+                std::equal(ref.positions.begin(), ref.positions.end(), positions.begin()) &&
+                ref.moves.size() == ply &&
+                same_move_history(ref.moves, std::vector<Move>(moves.begin(),
+                    moves.begin() + static_cast<std::vector<Move>::difference_type>(ply)));
+            bool ranked_witness = false;
+            bool cycle_interior_rejected = false;
+            bool lower_effective_depth = false;
+            std::map<std::string, MatchProvenance>::const_iterator witness =
+                result.provenance_by_code.find(ref.eco);
+            if (witness != result.provenance_by_code.end())
+                ranked_witness = witness->second.game_ply == static_cast<int>(ply) &&
+                    witness->second.reference_ply == ref.plies &&
+                    witness->second.position_key == key;
+            witness = result.cycle_rejected_provenance.find(ref.eco);
+            if (witness != result.cycle_rejected_provenance.end())
+                cycle_interior_rejected = witness->second.game_ply == static_cast<int>(ply) &&
+                    witness->second.reference_ply == ref.plies &&
+                    witness->second.position_key == key;
+            witness = result.mode4_lower_provenance.find(ref.eco);
+            if (witness != result.mode4_lower_provenance.end())
+                lower_effective_depth = witness->second.game_ply == static_cast<int>(ply) &&
+                    witness->second.reference_ply == ref.plies &&
+                    witness->second.position_key == key;
+            out << "{\"eco\":" << json_string(ref.eco)
+                << ",\"game_ply\":" << ply
+                << ",\"reference_ply\":" << ref.plies
+                << ",\"effective_game_ply\":" << effective
+                << ",\"cycle_count\":" << cycle_counts[ply]
+                << ",\"cycle_interior\":" << (cycle_interiors[ply] ? "true" : "false")
+                << ",\"eligible\":" << (eligible ? "true" : "false")
+                << ",\"ranked_witness\":" << (ranked_witness ? "true" : "false")
+                << ",\"cycle_interior_rejected\":" <<
+                    (cycle_interior_rejected ? "true" : "false")
+                << ",\"lower_effective_depth\":" <<
+                    (lower_effective_depth ? "true" : "false")
+                << ",\"exact_history\":" << (exact_history ? "true" : "false")
+                << ",\"position_key_epd\":" << json_string(key)
+                << ",\"reference_uci\":";
+            json_string_array(out, move_tokens(ref.moves));
+            out << '}';
+        }
+        out << ']'
+            << ",\"legacy_pgn_extract_match_policy\":"
+            << json_string("piece-placement/side comparison; native three-character terminal references; legacy G-R in [0,6]");
         out << ",\"pgn_extract_piece_hash_candidates\":[";
         bool first = true;
         for (std::set<const OpeningReference*>::const_iterator ref = candidates.begin();
@@ -977,13 +1112,15 @@ std::string unescape_tag(const std::string& raw)
     return value;
 }
 
-bool parse_tag_line(const std::string& line, std::size_t base, TagSpan& tag)
+bool parse_tag_line(const std::string& line, std::size_t base, TagSpan& tag,
+                    std::size_t* consumed = 0, std::size_t start = 0)
 {
-    std::size_t i = 0;
-    if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xef &&
+    std::size_t i = start;
+    if (i == 0 && line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xef &&
         static_cast<unsigned char>(line[1]) == 0xbb &&
         static_cast<unsigned char>(line[2]) == 0xbf) i = 3;
     while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    const std::size_t pair_start = i;
     if (i >= line.size() || line[i++] != '[') return false;
     std::size_t name_start = i;
     while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != ']') ++i;
@@ -1004,12 +1141,16 @@ bool parse_tag_line(const std::string& line, std::size_t base, TagSpan& tag)
     ++i;
     while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
     if (i >= line.size() || line[i] != ']') return false;
+    ++i;
     tag.value = unescape_tag(line.substr(value_start, value_end - value_start));
+    tag.pair_begin = base + pair_start;
+    tag.pair_end = base + i;
     tag.value_begin = base + value_start;
     tag.value_end = base + value_end;
     tag.line_begin = base;
     tag.line_end = base + line.size();
     tag.line_after = tag.line_end;
+    if (consumed) *consumed = i;
     return true;
 }
 
@@ -1031,11 +1172,27 @@ GameTags scan_header(const std::string& raw)
             last_line_end = at;
             continue;
         }
-        TagSpan tag;
-        if (!parse_tag_line(line, at, tag)) break;
-        tag.line_after = end == std::string::npos ? content_end : end + 1;
-        result.tags.push_back(tag);
-        saw_tag = true;
+        std::size_t cursor = 0;
+        bool line_has_tag = false;
+        while (cursor < line.size()) {
+            while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t' ||
+                   line[cursor] == '\r')) ++cursor;
+            if (cursor == line.size()) break;
+            TagSpan tag;
+            std::size_t consumed = cursor;
+            if (!parse_tag_line(line, at, tag, &consumed, cursor)) {
+                if (!saw_tag && !line_has_tag && trim(line).empty()) break;
+                if (line[cursor] == '[') result.valid = false;
+                cursor = line.size();
+                break;
+            }
+            tag.line_after = end == std::string::npos ? content_end : end + 1;
+            result.tags.push_back(tag);
+            saw_tag = true;
+            line_has_tag = true;
+            cursor = consumed;
+        }
+        if (!line_has_tag) break;
         last_line_end = end == std::string::npos ? content_end : end + 1;
         at = last_line_end;
     }
@@ -1247,6 +1404,8 @@ void insert_reference(OpeningBook& book, BookStats& stats,
     ++stats.references[key];
     ++stats.code_counts[eco];
     ++stats.rows;
+    const int pieces = piece_count_from_opening_key(key);
+    if (pieces < stats.min_position_pieces) stats.min_position_pieces = pieces;
     if (reference.plies > stats.max_plies) stats.max_plies = reference.plies;
     const int match_limit = reference.plies + (native_pgn ? 6 : 0);
     if (match_limit > stats.max_match_plies) stats.max_match_plies = match_limit;
@@ -1298,13 +1457,26 @@ bool add_pgn_opening(const std::string& eco, const std::string& pgn,
     std::vector<std::string> positions;
     std::vector<Move> moves;
     if (!opening_path(*game, positions, moves, error)) return false;
+    // Keep book-source quality checks separate from permissive PGN annotations.
+    for (const MoveNode* node = game->root; !node->children.empty(); ) {
+        node = node->children[0];
+        if (node->san.empty()) continue;
+        const char suffix = node->san[node->san.size() - 1];
+        if (suffix != '+' && suffix != '#') continue;
+        const std::string canonical = node->parent->position_after.san(node->move);
+        if (canonical.empty() || canonical[canonical.size() - 1] != suffix) {
+            error = "incorrect check/mate annotation in opening book SAN \"" + node->san + "\"";
+            return false;
+        }
+    }
     insert_reference(book, stats, positions.back(), eco, positions, moves, native_pgn);
     return true;
 }
 
 /* Scid ECO data has a few stale '+' check suffixes. Retry only book lines,
    removing a terminal '+' from SAN tokens; all remaining SAN and chess legality
-   checks still go through the ordinary parser. Stored game PGNs never use this. */
+   checks still go through the ordinary parser. Stored game PGNs retain their
+   source annotations without this book-specific quality check or correction. */
 bool add_scid_opening_moves(const std::string& eco, const std::string& moves,
                             OpeningBook& book, BookStats& stats,
                             std::string& error,
@@ -1764,29 +1936,163 @@ bool load_book(const std::string& path, OpeningBook& book, BookStats& stats,
     return true;
 }
 
-void record_match(Classification& best,
+bool better_match_provenance(const MatchProvenance& candidate,
+                             const MatchProvenance& prior)
+{
+    if (candidate.exact_history != prior.exact_history)
+        return candidate.exact_history;
+    if (candidate.has_history_score && prior.has_history_score)
+        return compare_distance(candidate.history_score, prior.history_score) < 0;
+    return candidate.has_history_score && !prior.has_history_score;
+}
+
+void merge_provenance(std::map<std::string, MatchProvenance>& destination,
+                      const std::map<std::string, MatchProvenance>& source)
+{
+    for (std::map<std::string, MatchProvenance>::const_iterator i = source.begin();
+         i != source.end(); ++i) {
+        std::map<std::string, MatchProvenance>::iterator prior = destination.find(i->first);
+        if (prior == destination.end()) {
+            destination.insert(*i);
+        } else {
+            const unsigned long occurrences = prior->second.equivalent_candidates +
+                i->second.equivalent_candidates;
+            if (better_match_provenance(i->second, prior->second))
+                prior->second = i->second;
+            prior->second.equivalent_candidates = occurrences;
+        }
+    }
+}
+
+void apply_match_provenance(Classification& result,
+                            const MatchProvenance& provenance)
+{
+    result.ply = provenance.game_ply;
+    result.reference_ply = provenance.reference_ply;
+    result.reference_ply_basis = provenance.reference_basis;
+    result.adjusted_game_ply = provenance.effective_ply;
+    result.neutral_cycles = provenance.cycles;
+    result.inside_completed_cycle = provenance.inside_cycle;
+    result.position_key = provenance.position_key;
+    result.fen = provenance.fen;
+    result.audit_json = provenance.audit_json;
+    result.provenance_unique = true;
+}
+
+void merge_equal_rank_match(Classification& best,
+                            const Classification& candidate)
+{
+    if (candidate.adjusted_game_ply < best.adjusted_game_ply) return;
+    if (candidate.adjusted_game_ply > best.adjusted_game_ply) {
+        best = candidate;
+        return;
+    }
+    if (candidate.inside_completed_cycle != best.inside_completed_cycle) {
+        if (candidate.inside_completed_cycle) {
+            merge_provenance(best.cycle_rejected_provenance,
+                             candidate.provenance_by_code);
+            merge_provenance(best.cycle_rejected_provenance,
+                             candidate.cycle_rejected_provenance);
+            return;
+        }
+        std::map<std::string, MatchProvenance> rejected = best.cycle_rejected_provenance;
+        merge_provenance(rejected, best.provenance_by_code);
+        merge_provenance(rejected, candidate.cycle_rejected_provenance);
+        best = candidate;
+        merge_provenance(best.cycle_rejected_provenance, rejected);
+        return;
+    }
+
+    best.alternatives.insert(candidate.alternatives.begin(), candidate.alternatives.end());
+    best.exact_alternatives.insert(candidate.exact_alternatives.begin(),
+                                   candidate.exact_alternatives.end());
+    for (std::map<std::string, HistoryDistance>::const_iterator i = candidate.history_scores.begin();
+         i != candidate.history_scores.end(); ++i) {
+        std::map<std::string, HistoryDistance>::iterator prior = best.history_scores.find(i->first);
+        if (prior == best.history_scores.end() || compare_distance(i->second, prior->second) < 0)
+            best.history_scores[i->first] = i->second;
+    }
+    merge_provenance(best.provenance_by_code, candidate.provenance_by_code);
+    merge_provenance(best.cycle_rejected_provenance,
+                     candidate.cycle_rejected_provenance);
+
+    std::set<std::string> matching;
+    if (!best.exact_alternatives.empty()) {
+        matching = best.exact_alternatives;
+    } else if (best.alternatives.size() == 1) {
+        matching = best.alternatives;
+    } else {
+        bool have_minimum = false;
+        HistoryDistance minimum;
+        for (std::set<std::string>::const_iterator code = best.alternatives.begin();
+             code != best.alternatives.end(); ++code) {
+            std::map<std::string, HistoryDistance>::const_iterator score = best.history_scores.find(*code);
+            if (score != best.history_scores.end() &&
+                (!have_minimum || compare_distance(score->second, minimum) < 0)) {
+                minimum = score->second;
+                have_minimum = true;
+            }
+        }
+        if (have_minimum) {
+            for (std::set<std::string>::const_iterator code = best.alternatives.begin();
+                 code != best.alternatives.end(); ++code) {
+                std::map<std::string, HistoryDistance>::const_iterator score = best.history_scores.find(*code);
+                if (score != best.history_scores.end() &&
+                    compare_distance(score->second, minimum) == 0)
+                    matching.insert(*code);
+            }
+        }
+    }
+    best.matching_codes = matching;
+    best.book_conflict = !best.exact_alternatives.empty() && best.exact_alternatives.size() > 1;
+    best.exact_history_match = !best.exact_alternatives.empty();
+    best.eco.clear();
+    best.provenance_unique = false;
+    best.reference_ply = -1;
+    best.reference_ply_basis.clear();
+    best.position_key.clear();
+    best.fen.clear();
+    if (matching.size() == 1) {
+        best.state = Classification::FOUND;
+        best.eco = *matching.begin();
+        std::map<std::string, MatchProvenance>::const_iterator witness =
+            best.provenance_by_code.find(best.eco);
+        if (witness != best.provenance_by_code.end())
+            apply_match_provenance(best, witness->second);
+    } else if (!matching.empty()) {
+        best.state = Classification::AMBIGUOUS;
+        if (!best.provenance_by_code.empty())
+            best.audit_json = best.provenance_by_code.begin()->second.audit_json;
+    }
+    if (best.state == Classification::AMBIGUOUS)
+        best.detail = best.exact_history_match ?
+            "conflicting ECO codes have the same exact reference history" :
+            "equal effective-depth candidates remain tied by historical distance";
+    else if (best.state == Classification::FOUND)
+        best.detail = best.exact_history_match ?
+            "exact reference history at the greatest effective depth" :
+            "historical ranking at the greatest effective depth";
+}
+
+void record_match(Classification& aggregate,
                   const OpeningBook& book,
                   const ReferenceHistoryCache& reference_histories,
                   const std::vector<OpeningReference>& references,
                   int wanted_length, int ply,
+                  unsigned long neutral_cycles, bool inside_cycle,
                   const std::vector<std::string>& game_history,
                   const std::vector<Move>& game_moves,
                   const std::vector<std::string>& game_sans,
                   const std::vector<std::string>& game_fens,
                   const std::string& key, const std::string& fen,
-                  bool include_debug, bool audit_details,
-                  bool compare_unique_history)
+                  bool include_debug, bool audit_details)
 {
-    if (ply < best.ply) return;
     std::set<std::string> exact, positional;
     std::vector<const OpeningReference*> eligible;
     std::vector<std::pair<std::string, const OpeningReference*> > ep_siblings;
-    bool has_other_code_level = false;
     for (std::vector<OpeningReference>::const_iterator i = references.begin(); i != references.end(); ++i) {
-        if (i->native_pgn && (ply < i->plies || ply - i->plies > 6)) continue;
+        if (!relative_reference_eligible(ply, i->plies, neutral_cycles)) continue;
         if (static_cast<int>(i->eco.size()) != wanted_length) {
-            if (compare_unique_history && (i->eco.size() == 3 || i->eco.size() == 4))
-                has_other_code_level = true;
             continue;
         }
         positional.insert(i->eco);
@@ -1820,7 +2126,7 @@ void record_match(Classification& best,
                 for (std::vector<OpeningReference>::const_iterator ref = sibling->second.begin();
                      ref != sibling->second.end(); ++ref) {
                     if (static_cast<int>(ref->eco.size()) != wanted_length) continue;
-                    if (ref->native_pgn && (ply < ref->plies || ply - ref->plies > 6)) continue;
+                    if (!relative_reference_eligible(ply, ref->plies, neutral_cycles)) continue;
                     ep_siblings.push_back(std::make_pair(sibling_key, &*ref));
                 }
             }
@@ -1831,34 +2137,31 @@ void record_match(Classification& best,
     std::string evidence;
     if (positional.size() == 1) {
         if (include_debug)
-            evidence = "one ECO code names this exact legal position; history comparison skipped";
-        /* Normally an unambiguous position needs no history scoring.  In
-           mode 4, however, a same-depth three/four-character cross-prefix
-           decision must compare the two existing histories on equal terms. */
-        if (has_other_code_level) {
-            const ReducedHistory reduced_game = erase_state_cycles(game_history, game_moves);
-            for (std::vector<const OpeningReference*>::const_iterator i = eligible.begin();
-                 i != eligible.end(); ++i) {
-                const OpeningReference& ref = **i;
-                HistoryDistance distance = compare_histories(reduced_game,
-                                                              reduced_reference_history(ref, reference_histories),
-                                                              audit_details);
-                distance.reference_plies = ref.plies;
-                std::map<std::string, HistoryDistance>::iterator prior = scores.find(ref.eco);
-                if (prior == scores.end() || compare_distance(distance, prior->second) < 0 ||
-                    (compare_distance(distance, prior->second) == 0 &&
-                     distance.reference_plies < prior->second.reference_plies))
-                    scores[ref.eco] = distance;
+            evidence = "one ECO code names this exact legal position; history compared for equal-depth ranking";
+        /* A different position at the same effective depth can carry a
+           competing code. Keep comparable history evidence even when this
+           individual position has only one code. */
+        const ReducedHistory reduced_game = erase_state_cycles(game_history, game_moves);
+        for (std::vector<const OpeningReference*>::const_iterator i = eligible.begin();
+             i != eligible.end(); ++i) {
+            const OpeningReference& ref = **i;
+            HistoryDistance distance = compare_histories(reduced_game,
+                reduced_reference_history(ref, reference_histories), audit_details);
+            distance.reference_plies = ref.plies;
+            std::map<std::string, HistoryDistance>::iterator prior = scores.find(ref.eco);
+            if (prior == scores.end() || compare_distance(distance, prior->second) < 0 ||
+                (compare_distance(distance, prior->second) == 0 &&
+                 distance.reference_plies < prior->second.reference_plies))
+                scores[ref.eco] = distance;
+        }
+        if (include_debug && !scores.empty()) {
+            std::ostringstream summary;
+            for (std::map<std::string, HistoryDistance>::const_iterator i = scores.begin();
+                 i != scores.end(); ++i) {
+                if (i != scores.begin()) summary << ';';
+                summary << i->first << '[' << distance_text(i->second) << ']';
             }
-            if (include_debug && !scores.empty()) {
-                std::ostringstream summary;
-                for (std::map<std::string, HistoryDistance>::const_iterator i = scores.begin();
-                     i != scores.end(); ++i) {
-                    if (i != scores.begin()) summary << ';';
-                    summary << i->first << '[' << distance_text(i->second) << ']';
-                }
-                evidence = summary.str();
-            }
+            evidence = summary.str();
         }
     } else {
         const ReducedHistory reduced_game = erase_state_cycles(game_history, game_moves);
@@ -1903,39 +2206,42 @@ void record_match(Classification& best,
     const std::set<std::string>& matching = exact_match ? exact :
         (positional.size() == 1 ? positional : distance_best);
     if (matching.empty()) return;
-    best.ply = ply;
-    best.position_key = include_debug ? key : std::string();
-    best.fen = include_debug ? fen : std::string();
-    best.alternatives = include_debug ? positional : std::set<std::string>();
-    best.exact_alternatives = exact;
-    best.matching_codes = matching;
-    best.history_scores = scores;
-    best.exact_history_match = exact_match;
-    best.book_conflict = exact_match && exact.size() > 1;
-    best.history_evidence = evidence;
-    best.eco.clear();
+    Classification candidate;
+    candidate.ply = ply;
+    candidate.neutral_cycles = neutral_cycles;
+    candidate.adjusted_game_ply = compensated_game_ply(ply, neutral_cycles);
+    candidate.inside_completed_cycle = inside_cycle;
+    candidate.position_key = include_debug ? key : std::string();
+    candidate.fen = include_debug ? fen : std::string();
+    candidate.alternatives = positional;
+    candidate.exact_alternatives = exact;
+    candidate.matching_codes = matching;
+    candidate.history_scores = scores;
+    candidate.exact_history_match = exact_match;
+    candidate.book_conflict = exact_match && exact.size() > 1;
+    candidate.history_evidence = evidence;
     if (include_debug) {
-        if (exact_match) best.detail = "exact reference moves and full legal position history";
-        else if (positional.size() == 1) best.detail = "unique ECO code for the deepest legal position";
+        if (exact_match) candidate.detail = "exact reference moves and full legal position history";
+        else if (positional.size() == 1) candidate.detail = "unique ECO code at an eligible reference position";
         else if (matching.size() == 1) {
             const HistoryDistance& distance = scores[*matching.begin()];
             std::ostringstream detail;
             detail << "minimum historical distance selected " << *matching.begin() << ": "
                    << distance_text(distance);
-            best.detail = detail.str();
+            candidate.detail = detail.str();
         } else {
-            best.detail = "historical distance ties between " + code_list(matching);
+            candidate.detail = "historical distance ties between " + code_list(matching);
         }
     }
     if (matching.size() != 1) {
-        best.state = Classification::AMBIGUOUS;
+        candidate.state = Classification::AMBIGUOUS;
         if (include_debug) {
-            if (exact_match) best.detail = "conflicting ECO codes have the same exact reference history";
-            else if (positional.size() > 1) best.detail = "no unique ECO code has minimum historical distance";
+            if (exact_match) candidate.detail = "conflicting ECO codes have the same exact reference history";
+            else if (positional.size() > 1) candidate.detail = "no unique ECO code has minimum historical distance";
         }
     } else {
-        best.state = Classification::FOUND;
-        best.eco = *matching.begin();
+        candidate.state = Classification::FOUND;
+        candidate.eco = *matching.begin();
     }
     if (audit_details) {
         const std::string decision = exact_match ?
@@ -1943,10 +2249,68 @@ void record_match(Classification& best,
             (positional.size() == 1 ? "unique-code-at-position" :
              (matching.size() == 1 ? "unique-minimum-historical-distance" :
                                      "historical-distance-tie"));
-        best.audit_json = audit_match_json(eligible, ep_siblings, positional, exact, scores, matching,
-                                           exact_match, game_history, game_moves,
-                                           game_sans, game_fens, key, fen, decision);
+        candidate.audit_json = audit_match_json(eligible, ep_siblings, positional, exact, scores, matching,
+                                                exact_match, neutral_cycles, inside_cycle,
+                                                game_history, game_moves,
+                                                game_sans, game_fens, key, fen, decision);
     }
+    for (std::set<std::string>::const_iterator code = matching.begin();
+         code != matching.end(); ++code) {
+        MatchProvenance provenance;
+        provenance.code = *code;
+        provenance.game_ply = ply;
+        provenance.effective_ply = candidate.adjusted_game_ply;
+        provenance.cycles = neutral_cycles;
+        provenance.inside_cycle = inside_cycle;
+        provenance.exact_history = exact.find(*code) != exact.end();
+        provenance.position_key = key;
+        provenance.fen = fen;
+        provenance.audit_json = candidate.audit_json;
+        std::map<std::string, HistoryDistance>::const_iterator score = scores.find(*code);
+        if (exact.find(*code) != exact.end()) {
+            for (std::vector<const OpeningReference*>::const_iterator ref = eligible.begin();
+                 ref != eligible.end(); ++ref) {
+                if ((*ref)->eco == *code && (*ref)->positions.size() == game_history.size() &&
+                    std::equal((*ref)->positions.begin(), (*ref)->positions.end(), game_history.begin()) &&
+                    same_move_history((*ref)->moves, game_moves)) {
+                    provenance.reference_ply = (*ref)->plies;
+                    provenance.reference_basis = "exact-history";
+                    break;
+                }
+            }
+        } else if (score != scores.end()) {
+            provenance.reference_ply = score->second.reference_plies;
+            provenance.reference_basis = "historical-best";
+            provenance.history_score = score->second;
+            provenance.has_history_score = true;
+        } else {
+            const OpeningReference* witness = 0;
+            for (std::vector<const OpeningReference*>::const_iterator ref = eligible.begin();
+                 ref != eligible.end(); ++ref) {
+                if ((*ref)->eco != *code) continue;
+                if (!witness || (*ref)->plies > witness->plies) witness = *ref;
+                if (exact.find(*code) != exact.end() &&
+                    (*ref)->positions.size() == game_history.size() &&
+                    std::equal((*ref)->positions.begin(), (*ref)->positions.end(), game_history.begin()) &&
+                    same_move_history((*ref)->moves, game_moves)) {
+                    witness = *ref;
+                    break;
+                }
+            }
+            if (witness) {
+                provenance.reference_ply = witness->plies;
+                provenance.reference_basis = "eligible-position-witness";
+            }
+        }
+        candidate.provenance_by_code[*code] = provenance;
+    }
+    if (matching.size() == 1) {
+        std::map<std::string, MatchProvenance>::const_iterator witness =
+            candidate.provenance_by_code.find(*matching.begin());
+        if (witness != candidate.provenance_by_code.end())
+            apply_match_provenance(candidate, witness->second);
+    }
+    merge_equal_rank_match(aggregate, candidate);
 }
 
 std::set<std::string> join_codes(const std::set<std::string>& left,
@@ -1972,7 +2336,12 @@ std::string level_candidate_text(const char* label, const Classification& candid
     std::ostringstream out;
     out << label << "{";
     if (candidate.ply < 0) out << "none";
-    else out << "ply=" << candidate.ply
+    else out << "game-ply=" << candidate.ply
+             << ",reference-ply=" << candidate.reference_ply
+             << ",reference-ply-basis=" <<
+                    (candidate.reference_ply_basis.empty() ? "unknown" : candidate.reference_ply_basis)
+             << ",effective-ply=" << candidate.adjusted_game_ply
+             << ",cycle-interior=" << (candidate.inside_completed_cycle ? "yes" : "no")
              << ",state=" << (candidate.state == Classification::FOUND ? "found" : "ambiguous")
              << ",codes=" << code_list(candidate.matching_codes)
              << ",exact=" << code_list(candidate.exact_alternatives);
@@ -2031,8 +2400,21 @@ Classification select_mode4_match(const Classification& best3,
         result.mode4_priority = mode4_priority_text(best3, best4);
         return result;
     }
-    if (best3.ply > best4.ply) {
+    if (best3.adjusted_game_ply > best4.adjusted_game_ply ||
+        (best3.adjusted_game_ply == best4.adjusted_game_ply &&
+         best3.inside_completed_cycle != best4.inside_completed_cycle &&
+         !best3.inside_completed_cycle)) {
         result = best3;
+        if (best3.adjusted_game_ply > best4.adjusted_game_ply) {
+            merge_provenance(result.mode4_lower_provenance, best4.provenance_by_code);
+            merge_provenance(result.mode4_lower_provenance, best4.mode4_lower_provenance);
+        }
+        merge_provenance(result.cycle_rejected_provenance,
+                         best4.cycle_rejected_provenance);
+        if (best3.adjusted_game_ply == best4.adjusted_game_ply &&
+            best4.inside_completed_cycle)
+            merge_provenance(result.cycle_rejected_provenance,
+                             best4.provenance_by_code);
         result.fallback = result.state == Classification::FOUND;
         result.mode4_priority = mode4_priority_text(best3, best4);
         if (result.state == Classification::FOUND)
@@ -2040,8 +2422,21 @@ Classification select_mode4_match(const Classification& best3,
         else result.detail = "deeper ambiguous three-character match retained over shallower four-character match";
         return result;
     }
-    if (best4.ply > best3.ply) {
+    if (best4.adjusted_game_ply > best3.adjusted_game_ply ||
+        (best3.adjusted_game_ply == best4.adjusted_game_ply &&
+         best3.inside_completed_cycle != best4.inside_completed_cycle &&
+         !best4.inside_completed_cycle)) {
         result = best4;
+        if (best4.adjusted_game_ply > best3.adjusted_game_ply) {
+            merge_provenance(result.mode4_lower_provenance, best3.provenance_by_code);
+            merge_provenance(result.mode4_lower_provenance, best3.mode4_lower_provenance);
+        }
+        merge_provenance(result.cycle_rejected_provenance,
+                         best3.cycle_rejected_provenance);
+        if (best3.adjusted_game_ply == best4.adjusted_game_ply &&
+            best3.inside_completed_cycle)
+            merge_provenance(result.cycle_rejected_provenance,
+                             best3.provenance_by_code);
         result.mode4_priority = mode4_priority_text(best3, best4);
         return result;
     }
@@ -2086,9 +2481,11 @@ Classification select_mode4_match(const Classification& best3,
 
     const bool chosen_four = !selected.empty() && selected.size() == 4;
     result = chosen_four ? best4 : best3;
-    result.ply = best3.ply;
-    result.position_key = best3.position_key.empty() ? best4.position_key : best3.position_key;
-    result.fen = best3.fen.empty() ? best4.fen : best3.fen;
+    merge_provenance(result.provenance_by_code, chosen_four ? best3.provenance_by_code : best4.provenance_by_code);
+    merge_provenance(result.cycle_rejected_provenance,
+        chosen_four ? best3.cycle_rejected_provenance : best4.cycle_rejected_provenance);
+    merge_provenance(result.mode4_lower_provenance,
+        chosen_four ? best3.mode4_lower_provenance : best4.mode4_lower_provenance);
     result.alternatives = candidates;
     result.exact_alternatives = exact;
     result.matching_codes = contenders.empty() ? candidates : contenders;
@@ -2097,25 +2494,72 @@ Classification select_mode4_match(const Classification& best3,
     result.history_evidence = history_evidence_text(best3, best4);
     result.mode4_priority = mode4_priority_text(best3, best4);
     result.book_conflict = best3.book_conflict || best4.book_conflict;
-    result.audit_json.clear();
     if (selected.empty()) {
         result.state = Classification::AMBIGUOUS;
         result.eco.clear();
         result.fallback = false;
         result.detail = reason;
+        result.provenance_unique = false;
+        result.reference_ply = -1;
+        result.reference_ply_basis.clear();
+        result.position_key.clear();
+        result.fen.clear();
+        result.audit_json = chosen_four ? best4.audit_json : best3.audit_json;
+        if (result.audit_json.empty()) result.audit_json = chosen_four ? best3.audit_json : best4.audit_json;
     } else {
         result.state = Classification::FOUND;
         result.eco = selected;
         result.fallback = selected.size() == 3;
         result.detail = reason + "; selected " + selected;
+        std::map<std::string, MatchProvenance>::const_iterator witness =
+            result.provenance_by_code.find(selected);
+        if (witness != result.provenance_by_code.end())
+            apply_match_provenance(result, witness->second);
     }
     return result;
 }
 
+struct EffectiveRank {
+    int effective_ply;
+    EffectiveRank() : effective_ply(-1) {}
+};
+
+void observe_effective_rank(const OpeningBook& book, const std::string& key,
+                            int game_ply, unsigned long cycles,
+                            int pieces, int minimum_pieces, EffectiveRank& rank3,
+                            EffectiveRank& rank4, ClassificationTiming* timing)
+{
+    if (pieces < minimum_pieces) return;
+    const double lookup_start = timing ? monotonic_ms() : 0.0;
+    OpeningBook::const_iterator found = book.find(key);
+    if (timing) {
+        ++timing->book_lookups;
+        timing->lookup_ms += monotonic_ms() - lookup_start;
+    }
+    if (found == book.end()) return;
+    const int effective = compensated_game_ply(game_ply, cycles);
+    for (std::vector<OpeningReference>::const_iterator ref = found->second.begin();
+         ref != found->second.end(); ++ref) {
+        if (!relative_reference_eligible(game_ply, ref->plies, cycles)) continue;
+        EffectiveRank* rank = ref->eco.size() == 3 ? &rank3 :
+            (ref->eco.size() == 4 ? &rank4 : 0);
+        if (!rank) continue;
+        if (effective > rank->effective_ply) rank->effective_ply = effective;
+    }
+}
+
+bool selected_effective_rank(const EffectiveRank& rank, int game_ply,
+                             unsigned long cycles)
+{
+    return rank.effective_ply >= 0 &&
+        compensated_game_ply(game_ply, cycles) == rank.effective_ply;
+}
+
 Classification classify(const PgnGame& game, const OpeningBook& book,
                          const ReferenceHistoryCache& reference_histories,
-                         int book_max_plies, bool mode4, bool include_debug,
-                         bool audit_details, ClassificationTiming* timing)
+                         int minimum_indexed_pieces, bool mode4,
+                         bool include_debug, bool audit_details,
+                         ClassificationTiming* timing)
 {
     Classification result, best3, best4;
     if (include_debug) result.examined_fen = game.initial_position.to_fen();
@@ -2123,62 +2567,106 @@ Classification classify(const PgnGame& game, const OpeningBook& book,
     if (variant && !variant->empty() && *variant != "Standard" && *variant != "Chess") {
         result.state = Classification::INVALID; result.detail = "non-standard chess variant"; return result;
     }
-    Position position = game.initial_position;
-    int ply = 0;
-    std::string key = position_key(position,
-        timing ? &timing->fen_ms : 0, timing ? &timing->key_ms : 0);
+
+    std::string root_key_storage;
+    const std::string* root_key = 0;
+    if (!game.relative_position_keys.empty()) root_key = &game.relative_position_keys[0];
+    else {
+        root_key_storage = position_key(game.initial_position,
+            timing ? &timing->fen_ms : 0, timing ? &timing->key_ms : 0);
+        root_key = &root_key_storage;
+    }
+
+    /* First identify the winning effective-depth/interior tier independently
+       for each code length. The second pass evaluates only that compact tier,
+       avoiding retained histories for repeated equivalent positions. */
+    EffectiveRank rank3, rank4;
+    int scan_ply = 0;
+    const int root_pieces = !game.relative_piece_counts.empty() ?
+        game.relative_piece_counts[0] : piece_count_from_opening_key(*root_key);
+    observe_effective_rank(book, *root_key, 0, 0,
+                           root_pieces, minimum_indexed_pieces, rank3, rank4, timing);
+    const MoveNode* parent = game.root;
+    while (!parent->children.empty()) {
+        const MoveNode* node = parent->children[0];
+        if (node->san == "--") break;
+        ++scan_ply;
+        if (static_cast<std::size_t>(scan_ply) >= game.relative_position_keys.size()) break;
+        const std::string& key = game.relative_position_keys[static_cast<std::size_t>(scan_ply)];
+        const int pieces = static_cast<std::size_t>(scan_ply) < game.relative_piece_counts.size() ?
+            game.relative_piece_counts[static_cast<std::size_t>(scan_ply)] :
+            piece_count_from_opening_key(key);
+        if (pieces < minimum_indexed_pieces) break;
+        observe_effective_rank(book, key, scan_ply, node->completed_neutral_cycles,
+            pieces, minimum_indexed_pieces,
+            rank3, rank4, timing);
+        parent = node;
+    }
+
     std::vector<std::string> history;
     std::vector<Move> played_moves;
     std::vector<std::string> played_sans;
     std::vector<std::string> played_fens;
-    history.push_back(key);
-    if (audit_details) played_fens.push_back(position.to_fen());
+    history.push_back(*root_key);
+    if (audit_details) played_fens.push_back(game.initial_position.to_fen());
+    int ply = 0;
+    const std::string* key = root_key;
     double phase_start = timing ? monotonic_ms() : 0.0;
-    OpeningBook::const_iterator initial = book.find(key);
-    if (timing) timing->lookup_ms += monotonic_ms() - phase_start;
-    if (initial != book.end()) {
-        const std::string initial_fen = include_debug ? position.to_fen() : std::string();
+    OpeningBook::const_iterator initial = book.find(*key);
+    if (timing) { ++timing->book_lookups; timing->lookup_ms += monotonic_ms() - phase_start; }
+    if (initial != book.end() &&
+        (selected_effective_rank(rank3, 0, 0) ||
+         selected_effective_rank(rank4, 0, 0))) {
+        const std::string fen = include_debug ? game.initial_position.to_fen() : std::string();
         phase_start = timing ? monotonic_ms() : 0.0;
-        record_match(best3, book, reference_histories, initial->second, 3, 0, history, played_moves,
-                     played_sans, played_fens, key, initial_fen, include_debug, audit_details, mode4);
-        record_match(best4, book, reference_histories, initial->second, 4, 0, history, played_moves,
-                     played_sans, played_fens, key, initial_fen, include_debug, audit_details, mode4);
+        if (selected_effective_rank(rank3, 0, 0))
+            record_match(best3, book, reference_histories, initial->second, 3, 0,
+                0, false, history, played_moves, played_sans, played_fens,
+                *key, fen, include_debug, audit_details);
+        if (selected_effective_rank(rank4, 0, 0))
+            record_match(best4, book, reference_histories, initial->second, 4, 0,
+                0, false, history, played_moves, played_sans, played_fens,
+                *key, fen, include_debug, audit_details);
         if (timing) timing->history_ms += monotonic_ms() - phase_start;
     }
-    const MoveNode* parent = game.root;
-    const int depth_limit = book_max_plies < MAX_CLASSIFY_PLIES ?
-        book_max_plies : MAX_CLASSIFY_PLIES;
-    while (!parent->children.empty() && ply < depth_limit) {
+
+    parent = game.root;
+    while (!parent->children.empty()) {
         const MoveNode* node = parent->children[0];
-        if (node->san == "--") {
-            result.state = Classification::INVALID; result.detail = "analytical null move on main line"; return result;
-        }
-        position = node->position_after;
+        if (node->san == "--") break;
+        ++ply;
+        const Position* position = &node->position_after;
+        if (static_cast<std::size_t>(ply) >= game.relative_position_keys.size()) break;
+        key = &game.relative_position_keys[static_cast<std::size_t>(ply)];
+        const int pieces = static_cast<std::size_t>(ply) < game.relative_piece_counts.size() ?
+            game.relative_piece_counts[static_cast<std::size_t>(ply)] : piece_count_from_opening_key(*key);
+        if (pieces < minimum_indexed_pieces) break;
         played_moves.push_back(node->move);
         if (audit_details) {
             played_sans.push_back(node->san);
-            played_fens.push_back(position.to_fen());
+            played_fens.push_back(position->to_fen());
         }
-        ++ply;
+        history.push_back(*key);
         result.examined_plies = ply;
-        if (include_debug) result.examined_fen = position.to_fen();
-        key = position_key(position,
-            timing ? &timing->fen_ms : 0, timing ? &timing->key_ms : 0);
-        history.push_back(key);
-        int pieces = 0;
-        for (int square = 0; square < 64; ++square)
-            if (position.piece_at(square) != 0) ++pieces;
-        if (pieces < 20) break;
+        if (include_debug) result.examined_fen = position->to_fen();
         phase_start = timing ? monotonic_ms() : 0.0;
-        OpeningBook::const_iterator found = book.find(key);
-        if (timing) timing->lookup_ms += monotonic_ms() - phase_start;
-        if (found != book.end()) {
-            const std::string fen = include_debug ? position.to_fen() : std::string();
+        OpeningBook::const_iterator found = book.find(*key);
+        if (timing) { ++timing->book_lookups; timing->lookup_ms += monotonic_ms() - phase_start; }
+        if (found != book.end() &&
+            (selected_effective_rank(rank3, ply, node->completed_neutral_cycles) ||
+             selected_effective_rank(rank4, ply, node->completed_neutral_cycles))) {
+            const std::string fen = include_debug ? position->to_fen() : std::string();
             phase_start = timing ? monotonic_ms() : 0.0;
-            record_match(best3, book, reference_histories, found->second, 3, ply, history, played_moves,
-                         played_sans, played_fens, key, fen, include_debug, audit_details, mode4);
-            record_match(best4, book, reference_histories, found->second, 4, ply, history, played_moves,
-                         played_sans, played_fens, key, fen, include_debug, audit_details, mode4);
+            if (selected_effective_rank(rank3, ply, node->completed_neutral_cycles))
+                record_match(best3, book, reference_histories, found->second, 3, ply,
+                    node->completed_neutral_cycles, node->inside_completed_neutral_cycle,
+                    history, played_moves, played_sans, played_fens,
+                    *key, fen, include_debug, audit_details);
+            if (selected_effective_rank(rank4, ply, node->completed_neutral_cycles))
+                record_match(best4, book, reference_histories, found->second, 4, ply,
+                    node->completed_neutral_cycles, node->inside_completed_neutral_cycle,
+                    history, played_moves, played_sans, played_fens,
+                    *key, fen, include_debug, audit_details);
             if (timing) timing->history_ms += monotonic_ms() - phase_start;
         }
         parent = node;
@@ -2189,7 +2677,7 @@ Classification classify(const PgnGame& game, const OpeningBook& book,
     else if (best3.ply >= 0) result = best3;
     result.examined_plies = examined_plies;
     result.examined_fen = examined_fen;
-    if (audit_details) append_audit_timeline(result, book, history, played_moves,
+    if (audit_details) append_audit_timeline(result, book, mode4, history, played_moves,
                                              played_sans, played_fens);
     return result;
 }
@@ -2197,27 +2685,68 @@ Classification classify(const PgnGame& game, const OpeningBook& book,
 struct ParseResult {
     PgnGame* game;
     std::string error;
+    std::string structural_error;
     PgnParseTiming timing;
-    ParseResult() : game(0) {}
+    bool san_error;
+    bool null_move;
+    int san_error_ply;
+    ParseResult() : game(0), san_error(false), null_move(false), san_error_ply(0) {}
     ~ParseResult() { delete game; }
 private:
     ParseResult(const ParseResult&);
     ParseResult& operator=(const ParseResult&);
 };
 
-void parse_game(const std::string& raw, ParseResult& result, int opening_horizon,
-                bool measure_timing)
+std::string san_error_diagnostic(const ParseResult& result)
+{
+    std::ostringstream out;
+    out << "ply " << result.san_error_ply << ": " << result.error;
+    return out.str();
+}
+
+void parse_game(const std::string& raw, ParseResult& result,
+                int book_max_reference_plies,
+                int minimum_indexed_pieces, bool measure_timing)
 {
     result.game = 0;
     result.error.clear();
+    result.structural_error.clear();
+    result.san_error = false;
+    result.null_move = false;
+    result.san_error_ply = 0;
     PgnDocument document;
-    const bool okay = PgnParser::parse_opening(raw, document, opening_horizon,
-                                               true,
-                                               measure_timing ? &result.timing : 0);
+    const bool okay = PgnParser::parse_opening_relative(raw, document,
+        book_max_reference_plies, minimum_indexed_pieces, true,
+        measure_timing ? &result.timing : 0);
     if (!okay || document.games.size() != 1 || !document.errors.empty() ||
         !document.warnings.empty() || document.skipped_variation_count != 0) {
         result.error = document.errors.empty() ? "invalid, truncated, or structurally ambiguous PGN" :
             document.errors[0].message;
+        if (document.games.size() == 1 && !document.errors.empty() &&
+            document.warnings.empty() && document.skipped_variation_count == 0 &&
+            (document.errors[0].message.find("illegal or invalid SAN move") == 0 ||
+             document.errors[0].message.find("analytical null move") == 0)) {
+            result.game = document.games[0];
+            document.games[0] = 0;
+            result.san_error = document.errors[0].message.find("illegal or invalid SAN move") == 0;
+            result.null_move = !result.san_error;
+            if (document.errors.size() > 1) {
+                std::ostringstream structural;
+                for (std::size_t i = 1; i < document.errors.size(); ++i) {
+                    if (i > 1) structural << "; ";
+                    structural << "line " << document.errors[i].line
+                               << ", column " << document.errors[i].column
+                               << ": " << document.errors[i].message;
+                }
+                result.structural_error = structural.str();
+            }
+            const MoveNode* node = result.game->root;
+            while (!node->children.empty()) {
+                node = node->children[0];
+                ++result.san_error_ply;
+            }
+            ++result.san_error_ply;
+        }
         return;
     }
     result.game = document.games[0];
@@ -2274,9 +2803,12 @@ class ClassifierPool {
 public:
     ClassifierPool(const OpeningBook& book,
                    const ReferenceHistoryCache& histories,
-                   int book_max_plies, bool mode4, bool debug,
+                   int book_max_reference_plies,
+                   int minimum_indexed_pieces, bool mode4, bool debug,
                    bool audit_details, bool timing)
-        : book_(book), histories_(histories), book_max_plies_(book_max_plies),
+        : book_(book), histories_(histories),
+          book_max_reference_plies_(book_max_reference_plies),
+          minimum_indexed_pieces_(minimum_indexed_pieces),
           mode4_(mode4), debug_(debug), audit_details_(audit_details),
           timing_(timing), ready_(false), stopping_(false),
           mutex_ready_(false), work_ready_(false), done_ready_(false)
@@ -2407,7 +2939,8 @@ public:
 private:
     const OpeningBook& book_;
     const ReferenceHistoryCache& histories_;
-    int book_max_plies_;
+    int book_max_reference_plies_;
+    int minimum_indexed_pieces_;
     bool mode4_;
     bool debug_;
     bool audit_details_;
@@ -2437,9 +2970,7 @@ private:
         }
         double phase_start = timing_ ? monotonic_ms() : 0.0;
         parse_game(item.raw, item.parsed,
-                   book_max_plies_ < MAX_CLASSIFY_PLIES ?
-                       (book_max_plies_ < 0 ? 0 : book_max_plies_) : MAX_CLASSIFY_PLIES,
-                   timing_);
+                   book_max_reference_plies_, minimum_indexed_pieces_, timing_);
         if (timing_) item.parse_ms = monotonic_ms() - phase_start;
         phase_start = timing_ ? monotonic_ms() : 0.0;
         if (!item.parsed.game) {
@@ -2447,8 +2978,19 @@ private:
             item.classification.detail = item.parsed.error;
         } else {
             item.classification = classify(*item.parsed.game, book_, histories_,
-                book_max_plies_, mode4_, debug_, audit_details_,
+                minimum_indexed_pieces_, mode4_, debug_, audit_details_,
                 timing_ ? &item.classification_timing : 0);
+            if (item.parsed.san_error || item.parsed.null_move) {
+                /* A root-only match is not a meaningful opening classification. */
+                if (item.classification.state == Classification::FOUND &&
+                    item.classification.ply <= 0) {
+                    item.classification.state = Classification::NONE;
+                    item.classification.eco.clear();
+                    item.classification.fallback = false;
+                    item.classification.detail =
+                        "no non-root opening match before invalid SAN";
+                }
+            }
         }
         if (timing_) item.classify_ms = monotonic_ms() - phase_start;
     }
@@ -2568,6 +3110,7 @@ bool patch_game(const std::string& raw, const GameTags& tags,
                 std::string& output)
 {
     output = raw;
+    if (!tags.valid) return false;
     std::vector<const TagSpan*> eco_tags;
     for (std::size_t i = 0; i < tags.tags.size(); ++i)
         if (tags.tags[i].name == "ECO") eco_tags.push_back(&tags.tags[i]);
@@ -2576,16 +3119,13 @@ bool patch_game(const std::string& raw, const GameTags& tags,
         const TagSpan& kept = *eco_tags[0];
         for (std::size_t i = 0; i < eco_tags.size(); ++i) {
             const TagSpan& tag = *eco_tags[i];
-            if (tag.line_begin > tag.value_begin || tag.value_begin > tag.value_end ||
-                tag.value_end > tag.line_end || tag.line_end > tag.line_after ||
-                tag.line_after > raw.size()) return false;
-            const std::string line = raw.substr(tag.line_begin, tag.line_end - tag.line_begin);
+            if (tag.pair_begin > tag.value_begin || tag.value_begin > tag.value_end ||
+                tag.value_end > tag.pair_end || tag.pair_end > raw.size()) return false;
+            const std::string pair = raw.substr(tag.pair_begin, tag.pair_end - tag.pair_begin);
             TagSpan verified;
-            if (!parse_tag_line(line, tag.line_begin, verified) || verified.name != "ECO" ||
+            if (!parse_tag_line(pair, tag.pair_begin, verified) || verified.name != "ECO" ||
                 verified.value_begin != tag.value_begin || verified.value_end != tag.value_end ||
                 verified.value != tag.value) return false;
-            if (tag.line_after != tag.line_end &&
-                !(tag.line_after == tag.line_end + 1 && raw[tag.line_end] == '\n')) return false;
         }
         /* Apply edits from right to left so original byte offsets stay valid. */
         std::vector<PatchEdit> edits;
@@ -2596,8 +3136,27 @@ bool patch_game(const std::string& raw, const GameTags& tags,
         edits.push_back(value_edit);
         for (std::size_t i = 1; i < eco_tags.size(); ++i) {
             PatchEdit remove;
-            remove.begin = eco_tags[i]->line_begin;
-            remove.end = eco_tags[i]->line_after;
+            const TagSpan& duplicate = *eco_tags[i];
+            bool surrounding_space = duplicate.line_begin <= duplicate.pair_begin &&
+                duplicate.pair_end <= duplicate.line_end && duplicate.line_end <= raw.size();
+            for (std::size_t p = duplicate.line_begin;
+                 surrounding_space && p < duplicate.pair_begin; ++p)
+                if (raw[p] != ' ' && raw[p] != '\t' && raw[p] != '\r')
+                    surrounding_space = false;
+            for (std::size_t p = duplicate.pair_end;
+                 surrounding_space && p < duplicate.line_end; ++p)
+                if (raw[p] != ' ' && raw[p] != '\t' && raw[p] != '\r')
+                    surrounding_space = false;
+            /* Keep a leading UTF-8 BOM even when the ECO pair is the only
+               tag on its physical line. Otherwise remove a tag-only line as
+               before; any trailing data makes the edit pair-local. */
+            const bool prefix_has_bom = duplicate.pair_begin >= duplicate.line_begin + 3 &&
+                static_cast<unsigned char>(raw[duplicate.line_begin]) == 0xef &&
+                static_cast<unsigned char>(raw[duplicate.line_begin + 1]) == 0xbb &&
+                static_cast<unsigned char>(raw[duplicate.line_begin + 2]) == 0xbf;
+            const bool remove_whole_line = surrounding_space && !prefix_has_bom;
+            remove.begin = remove_whole_line ? duplicate.line_begin : duplicate.pair_begin;
+            remove.end = remove_whole_line ? duplicate.line_after : duplicate.pair_end;
             remove.replacement.clear();
             edits.push_back(remove);
         }
@@ -3237,7 +3796,8 @@ void usage(std::ostream& out)
         << "  pgn-eco [OPTIONS] --output-dir DIR INPUT...\n"
         << "  pgn-eco [OPTIONS] --in-place INPUT...\n"
         << "  pgn-eco --update-books\n"
-        << "  pgn-eco --help\n\n"
+        << "  pgn-eco --help\n"
+        << "  pgn-eco --version\n\n"
         << "Operating modes (choose exactly one): --check, --output FILE,\n"
         << "--output-dir DIR, or --in-place. --fill-missing modifies output\n"
         << "classification; without it, --output modes update existing ECO tags.\n"
@@ -3253,13 +3813,15 @@ void usage(std::ostream& out)
         << "globally across all input files. Use -- before filenames starting with '-'.\n\n"
         << "ECO is three characters (A00-E99) by default; --mode 3 selects this\n"
         << "explicitly. --mode 4 enables a Scid-style letter extension.\n"
-        << "The deepest match wins across code lengths; a deeper 3-char match\n"
-        << "is reported as a fallback. At equal depth, exact history and\n"
-        << "historical distance are compared; unresolved cross-prefix ties\n"
-        << "stay ambiguous, while a unique same-prefix 4-char code may refine\n"
-        << "the 3-char code.\n"
-        << "Matching uses legal positions, exact histories and move-history distances.\n"
-        << "Complete reversible state cycles may be removed; ambiguous ties are preserved.\n"
+        << "The match with greatest effective game depth wins across code lengths;\n"
+        << "a 3-char result may be a mode-4 fallback. At equal depth, a candidate\n"
+        << "outside a completed neutral cycle is preferred. Exact history and\n"
+        << "historical distance rank remaining candidates; unresolved ties remain.\n"
+        << "A reference match needs effective depth R through R+6. Exact completed\n"
+        << "four-ply cycles reduce effective depth by four; other manoeuvres do not.\n"
+        << "Both modes stop at an illegal or ambiguous move or analytical null move.\n"
+        << "A unique non-root code from the legal prefix may still be written; moves\n"
+        << "are never repaired. --check returns 1 for such a parsing finding.\n"
         << "Existing ECO3 and ECO4 tags are syntactically valid in either mode.\n"
         << "--check reports exact, prefix-compatible, different, invalid, duplicate,\n"
         << "and missing tags separately; prefix-compatible is not an exact match.\n"
@@ -3267,8 +3829,9 @@ void usage(std::ostream& out)
         << "a unique result exists.\n"
         << "--fill-missing replaces one unsupported tag, but preserves valid tags\n"
         << "and duplicate tag groups. Slash values are never shortened.\n"
-        << "Only main-line SAN through the book horizon (max 40 plies) is validated;\n"
-        << "RAV SAN and later moves are skipped.\n"
+        << "Only relevant main-line SAN is checked; RAV SAN is not checked.\n"
+        << "Both modes use each reference's depth plus the six-ply relative window;\n"
+        << "the book-derived search bound can extend beyond 40 plies when needed.\n"
         << "--details, --per-game and --debug select exclusive --check reports.\n"
         << "--limit N processes at most N complete games across all inputs; check only.\n"
         << "--threads N sets the maximum worker count. Omitted or 0 selects automatic\n"
@@ -3288,7 +3851,8 @@ void usage(std::ostream& out)
         << "Exit status: 0 success/no findings, 1 differences or unresolved --check\n"
         << "findings, 2 processing or I/O error. An error takes precedence over status 1.\n"
         << "A multi-file output-dir or in-place run can leave earlier completed files\n"
-        << "in place if a later input fails.\n";
+        << "in place if a later input fails.\n"
+        << "--version prints the program version.\n";
 }
 
 enum Mode { MODE_NONE, MODE_CHECK, MODE_OUTPUT, MODE_OUTPUT_DIR, MODE_IN_PLACE, MODE_UPDATE_BOOKS };
@@ -3322,6 +3886,14 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; ++i) {
         std::string arg(argv[i]);
         if (!end_options && arg == "--") { end_options = true; continue; }
+        if (!end_options && arg == "--version") {
+            if (argc != 2 || i != 1) {
+                std::cerr << "pgn-eco: --version must be used by itself\n";
+                return 2;
+            }
+            std::cout << "pgn-eco " << PGN_ECO_VERSION << '\n';
+            return 0;
+        }
         if (!end_options && (arg == "--help" || arg == "-h")) { usage(std::cout); return 0; }
         if (end_options) { positional.push_back(arg); continue; }
         if (arg == "--check" || arg == "--output" || arg == "--output-dir" || arg == "--in-place") {
@@ -3539,22 +4111,23 @@ int main(int argc, char** argv)
         duplicate_eco_groups_repaired = 0, duplicate_eco_groups_left = 0,
         duplicate_groups_no_unique = 0, duplicate_groups_fill_protected = 0;
     std::map<std::string, unsigned long> check_outcomes;
-    unsigned long validated_mainline_plies = 0, skipped_rav_san_tokens = 0,
+    unsigned long validated_mainline_plies = 0, accepted_neutral_cycles = 0,
+        book_lookups = 0, skipped_rav_san_tokens = 0,
         skipped_late_mainline_san_tokens = 0;
     std::map<std::string, CodeStats> code_stats;
     std::map<std::string, unsigned long> shifts;
     double read_split_ms = 0.0, parse_ms = 0.0, tokenize_ms = 0.0,
-        semantic_ms = 0.0, san_ms = 0.0, header_ms = 0.0,
+        semantic_ms = 0.0, san_ms = 0.0, cycle_detection_ms = 0.0,
+        header_ms = 0.0,
         classify_ms = 0.0, fen_ms = 0.0, key_ms = 0.0,
         lookup_ms = 0.0, history_ms = 0.0, report_ms = 0.0;
     const char* timing_setting = std::getenv("PGN_ECO_TIMING");
     const bool detailed_timing = timing_setting && std::string(timing_setting) == "1";
-    const int opening_horizon = book_stats.max_match_plies < MAX_CLASSIFY_PLIES ?
-        (book_stats.max_match_plies < 0 ? 0 : book_stats.max_match_plies) :
-        MAX_CLASSIFY_PLIES;
     std::string raw;
     bool fatal = false;
-    ClassifierPool pool(book, reference_histories, book_stats.max_match_plies,
+    ClassifierPool pool(book, reference_histories, book_stats.max_plies,
+                        book_stats.min_position_pieces == INT_MAX ? 0 :
+                            book_stats.min_position_pieces,
                         mode4, report_mode == REPORT_DEBUG, audit_details,
                         detailed_timing);
     const std::size_t batch_capacity = thread_count >= MAX_BATCH_GAMES / 2 ?
@@ -3715,7 +4288,9 @@ int main(int argc, char** argv)
                     tokenize_ms += item->parsed.timing.tokenize_ms;
                     semantic_ms += item->parsed.timing.semantic_ms;
                     san_ms += item->parsed.timing.san_ms;
+                    cycle_detection_ms += item->parsed.timing.cycle_detection_ms;
                     validated_mainline_plies += item->parsed.timing.validated_mainline_plies;
+                    accepted_neutral_cycles += item->parsed.timing.accepted_neutral_cycles;
                     skipped_rav_san_tokens += item->parsed.timing.skipped_rav_san_tokens;
                     skipped_late_mainline_san_tokens +=
                         item->parsed.timing.skipped_late_mainline_san_tokens;
@@ -3729,6 +4304,7 @@ int main(int argc, char** argv)
                 key_ms += item->classification_timing.key_ms;
                 lookup_ms += item->classification_timing.lookup_ms;
                 history_ms += item->classification_timing.history_ms;
+                book_lookups += item->classification_timing.book_lookups;
             }
             const unsigned long file_game_number = item->file_game_number;
             const double report_start = detailed_timing ? monotonic_ms() : 0.0;
@@ -3750,13 +4326,17 @@ int main(int argc, char** argv)
             invalid_eco_values_found += invalid_values_this_game;
             if (eco_status == ECO_DUPLICATE) ++duplicate_eco_groups_found;
             if (eco_status == ECO_INVALID || eco_status == ECO_DUPLICATE) ++invalid;
-            if (classification_invalid) ++invalid_openings;
-            else if (classification_ambiguous) ++ambiguous;
+            if (classification_invalid || item->parsed.san_error || item->parsed.null_move)
+                ++invalid_openings;
+            if (classification_ambiguous) ++ambiguous;
             else if (classification_none && !item->preserve_existing) ++unclassifiable;
 
-            std::string classification_status = classification_found ? "classified" :
+            std::string classification_status = classification_found ?
+                ((item->parsed.san_error || item->parsed.null_move) ? "classified-valid-prefix" : "classified") :
                 (classification_invalid ? "invalid PGN" :
-                 (classification_ambiguous ? "ambiguous" : "unclassifiable"));
+                 (classification_ambiguous ?
+                    ((item->parsed.san_error || item->parsed.null_move) ? "ambiguous-valid-prefix" : "ambiguous") :
+                  ((item->parsed.san_error || item->parsed.null_move) ? "unclassifiable-valid-prefix" : "unclassifiable")));
             std::string tag_status = eco_status == ECO_ABSENT ? "missing" :
                 (eco_status == ECO_DUPLICATE ? "duplicate" :
                  (eco_status == ECO_INVALID ? "invalid-notation" :
@@ -3838,6 +4418,23 @@ int main(int argc, char** argv)
                     }
                 }
             }
+            if (item->parsed.san_error || item->parsed.null_move) {
+                std::cerr << "pgn-eco: warning: " << input_path << ": game "
+                          << file_game_number << ": "
+                          << (item->parsed.null_move ? "analytical null move" : "invalid SAN")
+                          << " at ply "
+                          << item->parsed.san_error_ply << ": " << item->parsed.error;
+                if (classification_found)
+                    std::cerr << "; retaining ECO " << classification.eco
+                              << " from the valid prefix only";
+                else
+                    std::cerr << "; no unique non-root ECO code will be written";
+                std::cerr << '\n';
+            }
+            if (!item->parsed.structural_error.empty())
+                std::cerr << "pgn-eco: structural error after valid-prefix stop: "
+                          << input_path << ": game " << file_game_number << ": "
+                          << item->parsed.structural_error << '\n';
             if (mode == MODE_CHECK) {
                 if (report_mode == REPORT_PER_GAME) {
                     if (input_files.size() > 1) std::cout << "file=" << input_path << " | ";
@@ -3849,6 +4446,13 @@ int main(int argc, char** argv)
                               << " | tag_status=" << tag_status
                               << " | classification=" << classification_status
                               << " | existing_tags=" << diagnostic_tag_values(raw, headers);
+                    if (item->parsed.san_error || item->parsed.null_move)
+                        std::cout << " | parser=" << (item->parsed.null_move ? "analytical-null" : "invalid-SAN")
+                                  << " | parse_detail="
+                                  << json_string(san_error_diagnostic(item->parsed));
+                    if (!item->parsed.structural_error.empty())
+                        std::cout << " | structural_error="
+                                  << json_string(item->parsed.structural_error);
                     if (classification.state == Classification::AMBIGUOUS)
                         std::cout << " | ambiguity=" <<
                             (classification.book_conflict ? "book-data-contradiction" : "history-tie");
@@ -3861,9 +4465,23 @@ int main(int argc, char** argv)
                               << " | status=" << status << " | source-id=" << source_id
                               << " | tag_status=" << tag_status
                               << " | classification=" << classification_status
-                              << " | existing_tags=" << diagnostic_tag_values(raw, headers) << '\n'
-                              << "  reference_ply=" << classification.ply
-                              << " reference_position=\"" << (classification.position_key.empty() ? "-" : classification.position_key)
+                              << " | existing_tags=" << diagnostic_tag_values(raw, headers);
+                    if (item->parsed.san_error || item->parsed.null_move)
+                        std::cout << " | parser=" << (item->parsed.null_move ? "analytical-null" : "invalid-SAN")
+                                  << " | parse_detail="
+                                  << json_string(san_error_diagnostic(item->parsed));
+                    if (!item->parsed.structural_error.empty())
+                        std::cout << " | structural_error="
+                                  << json_string(item->parsed.structural_error);
+                    std::cout << '\n'
+                              << "  game_ply=" << classification.ply
+                              << " reference_ply=" << classification.reference_ply;
+                    if (classification.adjusted_game_ply >= 0)
+                        std::cout << " neutral_four_ply_cycles=" << classification.neutral_cycles
+                                  << " effective_ply=" << classification.adjusted_game_ply
+                                  << " cycle_interior="
+                                  << (classification.inside_completed_cycle ? "yes" : "no");
+                    std::cout << " reference_position=\"" << (classification.position_key.empty() ? "-" : classification.position_key)
                               << "\" FEN=\"" << (classification.fen.empty() ? "-" : classification.fen)
                               << "\" examined_halfmoves=" << classification.examined_plies
                               << " examined_FEN=\"" << (classification.examined_fen.empty() ? "-" : classification.examined_fen)
@@ -3881,6 +4499,70 @@ int main(int argc, char** argv)
                     std::cout << '\n';
                     if (audit_details && !classification.audit_json.empty())
                         std::cout << "AUDIT_JSON\t" << classification.audit_json << '\n';
+                    if (audit_details) {
+                        for (std::map<std::string, MatchProvenance>::const_iterator i =
+                                 classification.provenance_by_code.begin();
+                             i != classification.provenance_by_code.end(); ++i) {
+                            std::cout << "AUDIT_CANDIDATE_JSON\t{\"role\":\"ranked\",\"eco\":"
+                                      << json_string(i->first) << ",\"game_ply\":"
+                                      << i->second.game_ply << ",\"reference_ply\":"
+                                      << i->second.reference_ply << ",\"reference_ply_basis\":"
+                                      << json_string(i->second.reference_basis)
+                                      << ",\"effective_ply\":"
+                                      << i->second.effective_ply << ",\"cycles\":"
+                                      << i->second.cycles << ",\"cycle_interior\":"
+                                      << (i->second.inside_cycle ? "true" : "false")
+                                      << ",\"position_key\":"
+                                      << json_string(i->second.position_key)
+                                      << ",\"fen\":" << json_string(i->second.fen)
+                                      << ",\"history_score\":"
+                                      << json_string(i->second.has_history_score ?
+                                          distance_text(i->second.history_score) : "-")
+                                      << ",\"equivalent_candidates\":"
+                                      << i->second.equivalent_candidates << "}\n";
+                        }
+                        for (std::map<std::string, MatchProvenance>::const_iterator i =
+                                 classification.cycle_rejected_provenance.begin();
+                             i != classification.cycle_rejected_provenance.end(); ++i) {
+                            std::cout << "AUDIT_CANDIDATE_JSON\t{\"role\":\"cycle-interior-rejected\",\"eco\":"
+                                      << json_string(i->first) << ",\"game_ply\":"
+                                      << i->second.game_ply << ",\"reference_ply\":"
+                                      << i->second.reference_ply << ",\"reference_ply_basis\":"
+                                      << json_string(i->second.reference_basis)
+                                      << ",\"effective_ply\":"
+                                      << i->second.effective_ply << ",\"cycles\":"
+                                      << i->second.cycles << ",\"cycle_interior\":true"
+                                      << ",\"position_key\":"
+                                      << json_string(i->second.position_key)
+                                      << ",\"fen\":" << json_string(i->second.fen)
+                                      << ",\"history_score\":"
+                                      << json_string(i->second.has_history_score ?
+                                          distance_text(i->second.history_score) : "-")
+                                      << ",\"equivalent_candidates\":"
+                                      << i->second.equivalent_candidates << "}\n";
+                        }
+                        for (std::map<std::string, MatchProvenance>::const_iterator i =
+                                 classification.mode4_lower_provenance.begin();
+                             i != classification.mode4_lower_provenance.end(); ++i) {
+                            std::cout << "AUDIT_CANDIDATE_JSON\t{\"role\":\"lower-effective-depth\",\"eco\":"
+                                      << json_string(i->first) << ",\"game_ply\":"
+                                      << i->second.game_ply << ",\"reference_ply\":"
+                                      << i->second.reference_ply << ",\"reference_ply_basis\":"
+                                      << json_string(i->second.reference_basis)
+                                      << ",\"effective_ply\":"
+                                      << i->second.effective_ply << ",\"cycles\":"
+                                      << i->second.cycles << ",\"cycle_interior\":"
+                                      << (i->second.inside_cycle ? "true" : "false")
+                                      << ",\"position_key\":"
+                                      << json_string(i->second.position_key)
+                                      << ",\"fen\":" << json_string(i->second.fen)
+                                      << ",\"history_score\":"
+                                      << json_string(i->second.has_history_score ?
+                                          distance_text(i->second.history_score) : "-")
+                                      << ",\"equivalent_candidates\":"
+                                      << i->second.equivalent_candidates << "}\n";
+                        }
+                    }
                 }
             }
 
@@ -4063,16 +4745,20 @@ int main(int argc, char** argv)
         const double flush_start = monotonic_ms();
         report.flush();
         const double flush_ms = monotonic_ms() - flush_start;
-        const double structure_ms = semantic_ms > san_ms ? semantic_ms - san_ms : 0.0;
+        const double accounted_parse_ms = san_ms + cycle_detection_ms;
+        const double structure_ms = semantic_ms > accounted_parse_ms ?
+            semantic_ms - accounted_parse_ms : 0.0;
         const double classify_other_ms = classify_ms > fen_ms + key_ms + lookup_ms + history_ms ?
             classify_ms - fen_ms - key_ms - lookup_ms - history_ms : 0.0;
         std::cerr << "PGN_ECO_TIMING read_split=" << static_cast<unsigned long>(read_split_ms)
                   << "ms tokenize=" << static_cast<unsigned long>(tokenize_ms)
                   << "ms structure_and_bookkeeping=" << static_cast<unsigned long>(structure_ms)
                   << "ms SAN_and_legal_moves=" << static_cast<unsigned long>(san_ms)
+                  << "ms cycle_detection_and_keys=" << static_cast<unsigned long>(cycle_detection_ms)
                   << "ms FEN_format=" << static_cast<unsigned long>(fen_ms)
                   << "ms position_key=" << static_cast<unsigned long>(key_ms)
                   << "ms book_lookup=" << static_cast<unsigned long>(lookup_ms)
+                  << "ms position_lookups=" << book_lookups
                   << "ms history_comparison=" << static_cast<unsigned long>(history_ms)
                   << "ms classify_other=" << static_cast<unsigned long>(classify_other_ms)
                   << "ms header_and_tag_inspection=" << static_cast<unsigned long>(header_ms)
@@ -4081,9 +4767,22 @@ int main(int argc, char** argv)
                   << "; worker_pool_started=" << (pool_started ? "yes" : "no")
                   << "; worker_limit=" << thread_count
                   << "; validated_mainline_plies=" << validated_mainline_plies
+                  << "; accepted_neutral_four_ply_cycles=" << accepted_neutral_cycles
                   << "; skipped_rav_SAN_tokens=" << skipped_rav_san_tokens
-                  << "; skipped_late_mainline_SAN_tokens=" << skipped_late_mainline_san_tokens
-                  << "; opening_horizon=" << opening_horizon << " ply\n";
+                  << "; skipped_late_mainline_SAN_tokens=" << skipped_late_mainline_san_tokens;
+        if (mode4) {
+            std::cerr << "; mode4_max_reference_depth=" << book_stats.max_plies
+                      << "; mode4_minimum_indexed_pieces="
+                      << (book_stats.min_position_pieces == INT_MAX ? 0 :
+                          book_stats.min_position_pieces)
+                      << "; relative_depth=R<=E<=R+6; cycle compensation enabled\n";
+        } else {
+            std::cerr << "; mode3_max_reference_depth=" << book_stats.max_plies
+                      << "; mode3_minimum_indexed_pieces="
+                      << (book_stats.min_position_pieces == INT_MAX ? 0 :
+                          book_stats.min_position_pieces)
+                      << "; relative_depth=R<=E<=R+6; cycle compensation enabled\n";
+        }
     }
     return mode == MODE_CHECK && (incorrect || prefix_compatible || missing || invalid ||
                                   ambiguous || unclassifiable || invalid_openings) ? 1 : 0;

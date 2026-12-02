@@ -1,4 +1,5 @@
 #include "pgn_eco/pgn.h"
+#include "pgn_eco/relative_depth.h"
 
 #include <cctype>
 #include <climits>
@@ -22,12 +23,38 @@ uint64_t allocate_game_identity()
     return identity;
 }
 
+/* MoveNode ownership is a tree but main lines can be very deep. Walk each
+   last-child edge and backtrack through parent links so destruction uses
+   constant call-stack depth and no auxiliary allocation. */
+void destroy_move_tree(MoveNode* node)
+{
+    while (node) {
+        if (!node->children.empty()) {
+            MoveNode* child = node->children.back();
+            node->children.pop_back();
+            node = child;
+        } else {
+            MoveNode* parent = node->parent;
+            delete node;
+            node = parent;
+        }
+    }
+}
+
 double parser_clock_ms()
 {
     struct timespec value;
     if (::clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0.0;
     return static_cast<double>(value.tv_sec) * 1000.0 +
         static_cast<double>(value.tv_nsec) / 1000000.0;
+}
+
+int position_piece_count(const Position& position)
+{
+    int pieces = 0;
+    for (int square = 0; square < 64; ++square)
+        if (position.piece_at(square) != 0) ++pieces;
+    return pieces;
 }
 }
 
@@ -42,22 +69,18 @@ PgnWarning::PgnWarning(int game, int warning_line, int warning_column,
                        const std::string& warning_message)
     : game_number(game), line(warning_line), column(warning_column),
       message(warning_message) {}
-MoveNode::MoveNode() : parent(0), has_move(false) {}
-MoveNode::~MoveNode()
-{
-    std::size_t index;
-    for (index = 0; index < children.size(); ++index) delete children[index];
-}
+MoveNode::MoveNode() : parent(0), completed_neutral_cycles(0),
+    inside_completed_neutral_cycle(false), has_move(false) {}
+MoveNode::~MoveNode() {}
 PgnGame::PgnGame() : root(new MoveNode()), initial_position(Position::standard()),
     result("*"), instance_identity_(allocate_game_identity())
 {}
 PgnGame::~PgnGame()
 {
-    std::size_t index;
-    delete root;
-    for (index = 0; index < trailing_items.size(); ++index)
+    destroy_move_tree(root);
+    for (std::size_t index = 0; index < trailing_items.size(); ++index)
         if (trailing_items[index].type == PgnTrailingItem::HYPOTHETICAL_VARIATION)
-            delete trailing_items[index].variation_root;
+            destroy_move_tree(trailing_items[index].variation_root);
 }
 uint64_t PgnGame::instance_identity() const { return instance_identity_; }
 const std::string* PgnGame::tag_value(const std::string& name) const
@@ -345,6 +368,16 @@ void add_error(PgnDocument& document, int game, const Token& token, const std::s
     document.errors.push_back(PgnError(game, token.line, token.column, message));
 }
 
+bool finish_opening_error(PgnDocument& document, PgnGame* game,
+                          const Token& token, const std::string& message,
+                          bool retain_valid_prefix)
+{
+    add_error(document, 1, token, message);
+    if (retain_valid_prefix) document.games.push_back(game);
+    else delete game;
+    return false;
+}
+
 bool configure_start(PgnGame& game, PgnDocument& document, int game_number, const Token& location)
 {
     const std::string* setup = game.tag_value("SetUp");
@@ -380,7 +413,8 @@ bool configure_start(PgnGame& game, PgnDocument& document, int game_number, cons
 }
 
 bool parse_opening_game(const std::string& text, PgnDocument& document,
-                        int max_mainline_plies, bool allow_initial_bom,
+                        int max_mainline_plies, int maximum_reference_plies,
+                        int minimum_indexed_pieces, bool allow_initial_bom,
                         PgnParseTiming* timing)
 {
     PgnGame* game = new PgnGame();
@@ -402,6 +436,12 @@ bool parse_opening_game(const std::string& text, PgnDocument& document,
         delete game;
         return false;
     }
+    const bool relative_mode = maximum_reference_plies >= 0;
+    if (relative_mode && minimum_indexed_pieces < 0) {
+        add_error(document, 1, location, "negative ECO minimum material");
+        delete game;
+        return false;
+    }
     if (!configure_start(*game, document, 1, location)) {
         delete game;
         return false;
@@ -412,36 +452,41 @@ bool parse_opening_game(const std::string& text, PgnDocument& document,
     parent->position_after = position;
     std::vector<bool> rav_has_move;
     bool mainline_has_move = false;
+    bool mainline_parse_stopped = false;
     bool result_seen = false;
     bool saw_content = !game->tags.empty();
     int analyzed_plies = 0;
+    bool relative_search_stopped = false;
+    std::string root_key;
+    if (relative_mode) {
+        root_key = position.opening_key();
+        game->relative_position_keys.push_back(root_key);
+        game->relative_piece_counts.push_back(position_piece_count(position));
+    }
+    NeutralCycleTracker cycle_tracker(root_key);
 
     while (token.type != TOKEN_END) {
         if (token.type == TOKEN_ERROR) {
-            add_error(document, 1, token, token.text);
-            delete game;
-            return false;
+            return finish_opening_error(document, game, token, token.text,
+                                        mainline_parse_stopped);
         }
         if (token.type == TOKEN_TAG) {
-            add_error(document, 1, token, "unexpected tag pair inside PGN record");
-            delete game;
-            return false;
+            return finish_opening_error(document, game, token,
+                "unexpected tag pair inside PGN record", mainline_parse_stopped);
         }
 
         if (!rav_has_move.empty()) {
             if (token.type == TOKEN_RAV_START) {
                 if (!rav_has_move.back()) {
-                    add_error(document, 1, token, "nested variation has no preceding move");
-                    delete game;
-                    return false;
+                    return finish_opening_error(document, game, token,
+                        "nested variation has no preceding move", mainline_parse_stopped);
                 }
                 rav_has_move.push_back(false);
             } else if (token.type == TOKEN_RAV_END) {
                 rav_has_move.pop_back();
             } else if (token.type == TOKEN_RESULT) {
-                add_error(document, 1, token, "result inside unclosed variation");
-                delete game;
-                return false;
+                return finish_opening_error(document, game, token,
+                    "result inside unclosed variation", mainline_parse_stopped);
             } else if (token.type == TOKEN_SAN) {
                 if (timing) ++timing->skipped_rav_san_tokens;
                 rav_has_move.back() = true;
@@ -463,23 +508,20 @@ bool parse_opening_game(const std::string& text, PgnDocument& document,
                 token = next_opening_token(lexer, timing);
                 continue;
             }
-            add_error(document, 1, token, "unexpected token after game termination marker");
-            delete game;
-            return false;
+            return finish_opening_error(document, game, token,
+                "unexpected token after game termination marker", mainline_parse_stopped);
         }
 
         if (token.type == TOKEN_RAV_START) {
             if (!mainline_has_move) {
-                add_error(document, 1, token, "variation has no preceding move");
-                delete game;
-                return false;
+                return finish_opening_error(document, game, token,
+                    "variation has no preceding move", mainline_parse_stopped);
             }
             rav_has_move.push_back(false);
             saw_content = true;
         } else if (token.type == TOKEN_RAV_END) {
-            add_error(document, 1, token, "unexpected variation end");
-            delete game;
-            return false;
+            return finish_opening_error(document, game, token,
+                "unexpected variation end", mainline_parse_stopped);
         } else if (token.type == TOKEN_RESULT) {
             game->result = token.text;
             result_seen = true;
@@ -487,49 +529,91 @@ bool parse_opening_game(const std::string& text, PgnDocument& document,
         } else if (token.type == TOKEN_SAN) {
             saw_content = true;
             mainline_has_move = true;
-            if (analyzed_plies >= max_mainline_plies) {
+            if (mainline_parse_stopped || relative_search_stopped ||
+                analyzed_plies >= max_mainline_plies) {
                 if (timing) ++timing->skipped_late_mainline_san_tokens;
             } else {
                 const std::string& san = token.text;
                 Move move;
                 Undo undo;
-                bool valid = false;
                 if (san == "--") {
-                    valid = !position.in_check(position.side_to_move()) &&
-                        position.make_null_move(undo);
-                } else {
-                    const double san_start = timing ? parser_clock_ms() : 0.0;
-                    valid = position.parse_san_and_make(san, move, undo);
-                    if (timing) timing->san_ms += parser_clock_ms() - san_start;
-                }
-                if (!valid) {
                     std::ostringstream detail;
-                    detail << "illegal or invalid SAN move \"" << san
-                           << "\" (expected "
+                    detail << "analytical null move \"--\" on main line (expected "
                            << (position.side_to_move() == WHITE ? "White" : "Black")
                            << " to move, FEN " << position.to_fen() << ")";
                     add_error(document, 1, token, detail.str());
-                    delete game;
-                    return false;
+                    /* Keep scanning PGN structure, but never reconstruct chess
+                       positions beyond this analytical token. */
+                    mainline_parse_stopped = true;
+                } else {
+                    const double san_start = timing ? parser_clock_ms() : 0.0;
+                    const bool valid = position.parse_san_and_make(san, move, undo);
+                    if (timing) timing->san_ms += parser_clock_ms() - san_start;
+                    if (!valid) {
+                        std::ostringstream detail;
+                        detail << "illegal or invalid SAN move \"" << san
+                               << "\" (expected "
+                               << (position.side_to_move() == WHITE ? "White" : "Black")
+                               << " to move, FEN " << position.to_fen() << ")";
+                        add_error(document, 1, token, detail.str());
+                        mainline_parse_stopped = true;
+                    } else {
+                        MoveNode* node = new MoveNode();
+                        node->parent = parent;
+                        node->move = move;
+                        node->san = san;
+                        node->has_move = true;
+                        node->position_after = position;
+                        parent->children.push_back(node);
+                        parent = node;
+                        ++analyzed_plies;
+                        if (relative_mode) {
+                        const int current_ply = analyzed_plies;
+                        const double cycle_start = timing ? parser_clock_ms() : 0.0;
+                        const std::string current_key = position.opening_key();
+                        game->relative_position_keys.push_back(current_key);
+                        const int pieces = position_piece_count(position);
+                        game->relative_piece_counts.push_back(pieces);
+                        const bool accepted_cycle =
+                            cycle_tracker.observe(current_key, current_ply);
+                        if (timing) {
+                            timing->cycle_detection_ms +=
+                                parser_clock_ms() - cycle_start;
+                            if (accepted_cycle) ++timing->accepted_neutral_cycles;
+                        }
+                        node->completed_neutral_cycles =
+                            cycle_tracker.cycles();
+                        if (accepted_cycle) {
+                            /* The accepted window is [current-4,current]. Its
+                               endpoints are excluded from the strict interior.
+                               This retroactive mark is only a final tie-break;
+                               match eligibility keeps the cycle count available
+                               at each candidate's own ply. */
+                            MoveNode* interior = node->parent;
+                            for (int offset = 1; offset <= 3 && interior; ++offset) {
+                                interior->inside_completed_neutral_cycle = true;
+                                interior = interior->parent;
+                            }
+                        }
+
+                        const int first_future_cycle_start =
+                            cycle_tracker.first_future_cycle_start(current_ply);
+                        if (pieces < minimum_indexed_pieces ||
+                            relative_search_exhausted(current_ply,
+                                maximum_reference_plies, cycle_tracker.cycles(),
+                                first_future_cycle_start))
+                            relative_search_stopped = true;
+                        }
+                        if (timing) ++timing->validated_mainline_plies;
+                    }
                 }
-                MoveNode* node = new MoveNode();
-                node->parent = parent;
-                node->move = move;
-                node->san = san;
-                node->has_move = true;
-                node->position_after = position;
-                parent->children.push_back(node);
-                parent = node;
-                ++analyzed_plies;
-                if (timing) ++timing->validated_mainline_plies;
             }
         } else if (token.type != TOKEN_MOVE_NUMBER &&
                    token.type != TOKEN_BARE_MOVE_NUMBER &&
                    token.type != TOKEN_COMMENT && token.type != TOKEN_NAG &&
                    token.type != TOKEN_ESCAPE_LINE) {
-            add_error(document, 1, token, "unexpected token in PGN movetext");
-            delete game;
-            return false;
+            return finish_opening_error(document, game, token,
+                "unexpected token in PGN movetext", mainline_parse_stopped);
         } else {
             saw_content = true;
         }
@@ -537,14 +621,12 @@ bool parse_opening_game(const std::string& text, PgnDocument& document,
     }
 
     if (!rav_has_move.empty()) {
-        add_error(document, 1, location, "unexpected EOF inside variation");
-        delete game;
-        return false;
+        return finish_opening_error(document, game, location,
+            "unexpected EOF inside variation", mainline_parse_stopped);
     }
     if (!saw_content) {
-        add_error(document, 1, location, "empty PGN game");
-        delete game;
-        return false;
+        return finish_opening_error(document, game, location,
+            "empty PGN game", mainline_parse_stopped);
     }
     document.games.push_back(game);
     return true;
@@ -811,7 +893,32 @@ bool PgnParser::parse_opening(const std::string& text, PgnDocument& document,
     /* The opening parser owns a Lexer and consumes tokens incrementally. */
     const double semantic_start = timing ? parser_clock_ms() : 0.0;
     const bool okay = parse_opening_game(text, document, max_mainline_plies,
-                                         allow_initial_bom, timing);
+                                         -1, 0, allow_initial_bom, timing);
+    if (timing) {
+        const double elapsed = parser_clock_ms() - semantic_start;
+        timing->semantic_ms = elapsed > timing->tokenize_ms ?
+            elapsed - timing->tokenize_ms : 0.0;
+    }
+    return okay && document.errors.empty();
+}
+
+bool PgnParser::parse_opening_relative(const std::string& text,
+                                       PgnDocument& document,
+                                       int maximum_reference_plies,
+                                       int minimum_indexed_pieces,
+                                       bool allow_initial_bom,
+                                       PgnParseTiming* timing)
+{
+    if (timing) *timing = PgnParseTiming();
+    document.clear();
+    if (maximum_reference_plies < 0) {
+        add_error(document, 1, Token(TOKEN_END, "", 1, 1),
+                  "negative maximum ECO reference depth");
+        return false;
+    }
+    const double semantic_start = timing ? parser_clock_ms() : 0.0;
+    const bool okay = parse_opening_game(text, document, INT_MAX,
+        maximum_reference_plies, minimum_indexed_pieces, allow_initial_bom, timing);
     if (timing) {
         const double elapsed = parser_clock_ms() - semantic_start;
         timing->semantic_ms = elapsed > timing->tokenize_ms ?

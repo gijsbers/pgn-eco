@@ -9,6 +9,7 @@ pgn-eco [OPTIONS] \-\-output-dir DIR INPUT...
 pgn-eco [OPTIONS] \-\-in-place INPUT...
 pgn-eco \-\-update-books
 pgn-eco [\-\-help | \-h]
+pgn-eco \-\-version
 .fi
 .SH DESCRIPTION
 PGN (Portable Game Notation) is a text format for chess games. ECO
@@ -129,6 +130,14 @@ Select three-character ECO3 or four-character Scid-style ECO4 classification.
 Mode 3 is the default and uses the Lichess book; mode 4 uses the Scid book.
 For example, mode 4 can calculate a code such as
 .BR A41e .
+Both modes compare each match with the depth of its own reference line. A
+match is eligible when effective game depth is at least the reference depth
+and no more than six plies beyond it. An exact completed neutral cycle of four
+plies reduces effective game depth by four. At the same greatest effective
+depth, a match inside a completed cycle loses priority when an outside match
+exists; move-history evidence then ranks the remaining candidates. Mode 4 may
+return a three-character fallback when that is the best supported match in
+the selected book.
 .TP
 .B \-\-eco-book FILE
 Use only the specified opening book. Supported formats include Lichess TSV,
@@ -172,6 +181,9 @@ no other options or input files.
 .TP
 .B \-\-help, \-h
 Print command usage.
+.TP
+.B \-\-version
+Print the program version.
 .PP
 .BR \-\-details ,
 .BR \-\-per-game ,
@@ -237,13 +249,31 @@ hard links and repeated aliases rather than changing their link behaviour.
 For multiple files, each replacement is separate; earlier completed files
 are not rolled back if a later file fails.
 .SH LIMITATIONS
-pgn-eco is an opening classifier, not a complete chess-game validator. It
-checks relevant legal moves near the start of the main line, up to the book
-horizon (at most 40 half-moves). It skips move legality checks inside RAVs
-(parenthesized variations) and after the opening horizon. It still checks PGN
-structure needed for safe record handling. Invalid moves in the relevant
-opening can prevent classification. Some positions are ambiguous or absent
-from the selected book.
+pgn-eco is an opening classifier, not a complete chess-game validator. Both
+modes check relevant legal moves on the main line and can continue beyond 40
+plies while an eligible reference match remains possible. The search discounts
+only exact four-ply cycles that return to the same strict position, including
+castling and legally available en-passant rights. It also stops when the
+remaining material cannot match any indexed book position, when the game ends,
+or when an invalid main-line move is reached during opening analysis.
+.PP
+Moves inside parenthesized variations (RAVs) are not checked for chess
+legality. PGN structure needed for safe processing is still checked. If an
+illegal or ambiguous SAN move, or an analytical null move, is reached during
+opening analysis, pgn-eco stops reconstructing positions and reports the
+finding. A unique ECO match from the valid prefix is still reported and may be
+written, but only if it matched a meaningful position after the starting
+position. The original move text is preserved; pgn-eco does not repair it. In
+\fB--check\fR this finding gives exit status 1.
+Some noncanonical spellings are accepted when they identify exactly one legal
+move. A pawn capture with no source file, such as \fBxc6\fR, is accepted only
+when exactly one legal pawn capture reaches that square. Other piece types do
+not count as pawn-capture candidates; pinned and otherwise illegal captures do
+not count either. A required promotion must still be given. The same notation
+has the same meaning in modes 3 and 4.
+An output operation can still return status 0 if it completes successfully.
+Moves after the proven opening search boundary are not checked for chess
+legality. Some positions are ambiguous or absent from the selected book.
 .PP
 Only standard chess is supported. A book may use different labels or cover
 different lines from another book.

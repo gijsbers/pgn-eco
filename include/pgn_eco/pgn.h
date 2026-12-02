@@ -59,6 +59,13 @@ struct MoveNode {
        are non-owning references; the regular children tree owns every node. */
     std::vector<PgnMoveItem> following_items;
     Position position_after;
+    /* Completed, greedily selected, non-overlapping exact four-ply cycles
+       on the legal main line through this node. Filled by the ECO opening
+       parser's relative-depth path. */
+    unsigned long completed_neutral_cycles;
+    /* True only for strict interior plies of a completed accepted cycle.
+       Used as a tie preference after effective-depth ranking. */
+    bool inside_completed_neutral_cycle;
     bool has_move;
 
     MoveNode();
@@ -91,6 +98,9 @@ public:
     PgnGame();
     ~PgnGame();
     const std::string* tag_value(const std::string& name) const;
+    /* Cached legal main-line identities/material for common ECO search. */
+    std::vector<std::string> relative_position_keys;
+    std::vector<int> relative_piece_counts;
 
 private:
     PgnGame(const PgnGame&);
@@ -118,11 +128,14 @@ struct PgnParseTiming {
     double tokenize_ms;
     double semantic_ms;
     double san_ms;
+    double cycle_detection_ms;
     unsigned long validated_mainline_plies;
+    unsigned long accepted_neutral_cycles;
     unsigned long skipped_rav_san_tokens;
     unsigned long skipped_late_mainline_san_tokens;
     PgnParseTiming() : tokenize_ms(0.0), semantic_ms(0.0), san_ms(0.0),
-        validated_mainline_plies(0), skipped_rav_san_tokens(0),
+        cycle_detection_ms(0.0), validated_mainline_plies(0),
+        accepted_neutral_cycles(0), skipped_rav_san_tokens(0),
         skipped_late_mainline_san_tokens(0) {}
 };
 
@@ -142,6 +155,18 @@ public:
                               int max_mainline_plies,
                               bool allow_initial_bom = true,
                               PgnParseTiming* timing = 0);
+
+    /* Common ECO search path. SAN is validated until no future reference match
+       can satisfy the relative depth rule, including pending cycle effects, or
+       until indexed material is impossible. On SAN failure or an analytical
+       null move, the legal prefix remains in document.games while the
+       function returns false and records the parser diagnostic. */
+    static bool parse_opening_relative(const std::string& text,
+                                       PgnDocument& document,
+                                       int maximum_reference_plies,
+                                       int minimum_indexed_pieces,
+                                       bool allow_initial_bom = true,
+                                       PgnParseTiming* timing = 0);
 };
 
 }

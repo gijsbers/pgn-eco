@@ -28,17 +28,26 @@ swaps. It also treats positions differently when an en-passant capture is
 actually legal in one but not the other. If these clues do not separate the
 candidates, it reports the result as ambiguous.
 
-In a full-database comparison, pgn-eco matched 6,914,075 of 6,916,303
-existing ECO4 tags (99.9678%) in one Scid-based collection. It also matched
-99.9726% of 999,964 paired ECO3 results from pgn-extract when both programs
-used the same book. These figures measure compatibility with existing labels
-and another program, not independent proof of a single correct answer. See
-the [validation summary](docs/validation-summary.md) for the scope and limits.
+Earlier full-database comparisons found high compatibility with stored ECO
+labels and with another classifier using the same book. Such comparisons are
+evidence of consistent behavior, not independent proof of one correct ECO
+answer. The [validation report](eco-classification-validation.md) explains
+the datasets, results and limits of that evidence.
 
-`pgn-eco` is an opening classifier, not a full game validator. It checks
-relevant legal moves near the start of the main line. It does not check every
-later move or the moves inside variations. If you need complete game
-validation, use a PGN validation tool as well.
+`pgn-eco` is an opening classifier, not a full game validator. It checks legal
+moves on the main line only while they can affect the opening result. If it
+encounters an illegal or ambiguous move, or an analytical null move, it stops
+reconstructing positions and reports the finding. A unique code from the legal
+prefix can still be used, provided the prefix reached a meaningful non-root
+opening position. The original move text is preserved and is never repaired.
+`--check` returns status 1 for the finding; output modes can write the prefix
+code and return status 0 when file processing succeeds. Moves in variations
+and moves beyond the proven opening search boundary are not fully validated.
+Use a PGN validation tool when you need complete game validation.
+
+The move reader also accepts a few noncanonical spellings when they identify
+exactly one legal move. For example, a pawn capture without its source file is
+accepted only when exactly one legal pawn can capture onto that square.
 
 ## Choose what to do
 
@@ -114,8 +123,17 @@ provide your own book:
 An explicit `--eco-book FILE` is the only book used for that run. Without
 it, `PGN_ECO_BOOK` or the installed default is used. Books can differ in the
 openings they cover and in the codes they assign. Mode 4 may return a
-three-character code when that deeper opening match is better supported than
-a shorter four-character match. Five-character ECO codes are not supported.
+three-character code when that result is better supported than an available
+four-character match. Five-character ECO codes are not supported.
+
+In both modes, pgn-eco compares the game's effective move depth with each
+reference line. A match is eligible when the game has reached at least the
+reference depth and is no more than six half-moves beyond it. An exact four-ply
+cycle that returns to the same legal position reduces effective depth by four
+plies. Among equally deep matches, a position inside such a completed cycle
+loses priority to one outside it; move-history evidence then helps resolve
+transpositions. This describes the selected book's classification policy, not
+a universal ECO taxonomy or a full-game legality check.
 
 ## Learn more
 
@@ -124,4 +142,9 @@ a shorter four-character match. Five-character ECO codes are not supported.
   syntax, output modes, safety details, environment settings and exit codes.
 - Read [`docs/technical-notes.md`](docs/technical-notes.md) for how position
   matching, transpositions and classification comparisons work.
-- See `LICENSE` and `THIRD_PARTY_NOTICES.md` for software and data terms.
+
+## License
+
+The pgn-eco program and project-authored documentation are licensed under GNU
+GPL version 3; see `COPYRIGHT` and `LICENSE`. Test data and other third-party
+materials may have separate terms listed in `THIRD_PARTY_NOTICES.md`.
